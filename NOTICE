@@ -1,0 +1,39 @@
+Polyglot Fluent Bit Fork (polyglot-acp/polyglot-fluent-bit)
+===========================================================
+
+This repository is a derivative work based on Fluent Bit:
+  Upstream project: https://github.com/fluent/fluent-bit
+  Copyright (C) 2015-2026 The Fluent Bit Authors
+  License: Apache License, Version 2.0 (see LICENSE)
+
+"Fluent Bit" is a trademark of the Cloud Native Computing Foundation (CNCF).
+Use of the Fluent Bit name in this fork is solely to describe the upstream
+origin of the software in accordance with Section 6 of the Apache License 2.0.
+
+Summary of Modifications by Polyglot
+------------------------------------
+All modifications are licensed under the Apache License, Version 2.0:
+
+1. plugins/in_podman_metrics/:
+   - Fixed invalid free of interior strsep() cursor pointer and matched
+     getline() buffers with standard free() (avoiding jemalloc/libc mismatches).
+   - Fixed out-of-bounds flb_sds_len() read on dirent->d_name in
+     name_starts_with().
+   - Added Podman Quadlet (--cgroups=split) systemd unit cgroup discovery
+     (<unit>.service/container) alongside classic libpod-* scopes.
+   - Fixed cgroups v2 CPU counter conversion (microseconds / 1e6 as double vs.
+     cgroups v1 nanoseconds / 1e9 as double).
+   - Added cgroups v2 memory.stat anonymous RSS ("anon") support,
+     container_memory_working_set_bytes gauge, clean "max" limit handling,
+     dynamic two-pass jsmn JSON token allocation, per-object JSON isolation,
+     sysfs recursion depth bounds, and stale container metric eviction.
+
+2. tests/runtime/in_podman_metrics.c & tests/runtime/data/podman/quadlet_cgroupv2/:
+   - Added runtime tests covering Quadlet cgroups v2, CPU precision on v1/v2,
+     80+ container dynamic token parsing, empty config handling, and stale
+     container eviction across scrape cycles.
+
+3. dockerfiles/Dockerfile.polyglot & .github/workflows/polyglot-ci.yml:
+   - Added ASan/UBSan/LSan + jemalloc CI verification and a slim distroless
+     linux/amd64 container build targeting GHCR with full Apache-2.0 LICENSE
+     and NOTICE attribution bundled in the image.

@@ -1,0 +1,154 @@
+# syntax=docker/dockerfile:1
+# Derived from Fluent Bit's dockerfiles/Dockerfile (Apache-2.0).
+# Copyright (C) 2015-2026 The Fluent Bit Authors
+# Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+#   Slim linux/amd64 distroless production build tailored for Polyglot telemetry
+#   (node_exporter_metrics, patched podman_metrics, systemd, opentelemetry, loki,
+#   prometheus_remote_write, prometheus_scrape) with LICENSE & NOTICE bundled.
+
+ARG RELEASE_VERSION=5.2.2-polyglot
+
+FROM debian:trixie-slim AS builder
+ARG RELEASE_VERSION
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN mkdir -p /fluent-bit/bin /fluent-bit/etc /fluent-bit/log
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    curl \
+    flex \
+    bison \
+    git \
+    make \
+    pkg-config \
+    libssl-dev \
+    libcurl4-openssl-dev \
+    libsystemd-dev \
+    zlib1g-dev \
+    libyaml-dev \
+    && apt-get satisfy -y cmake "cmake (<< 4.0)" \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src/fluent-bit
+COPY . ./
+
+WORKDIR /src/fluent-bit/build
+RUN cmake \
+    -DFLB_RELEASE=On \
+    -DFLB_SIMD=On \
+    -DFLB_JEMALLOC=On \
+    -DFLB_TLS=On \
+    -DFLB_SHARED_LIB=Off \
+    -DFLB_EXAMPLES=Off \
+    -DFLB_HTTP_SERVER=On \
+    -DFLB_METRICS=On \
+    -DFLB_LOG_NO_CONTROL_CHARS=On \
+    -DFLB_MINIMAL=On \
+    -DFLB_WASM=Off \
+    -DFLB_LUAJIT=Off \
+    -DFLB_STREAM_PROCESSOR=Off \
+    -DFLB_OUT_KAFKA=Off \
+    -DFLB_OUT_PGSQL=Off \
+    -DFLB_IN_NODE_EXPORTER_METRICS=On \
+    -DFLB_IN_PODMAN_METRICS=On \
+    -DFLB_IN_SYSTEMD=On \
+    -DFLB_IN_OPENTELEMETRY=On \
+    -DFLB_IN_PROMETHEUS_SCRAPE=On \
+    -DFLB_IN_FLUENTBIT_METRICS=On \
+    -DFLB_IN_TAIL=On \
+    -DFLB_IN_HTTP=On \
+    -DFLB_FILTER_MODIFY=On \
+    -DFLB_FILTER_RECORD_MODIFIER=On \
+    -DFLB_FILTER_PARSER=On \
+    -DFLB_FILTER_GREP=On \
+    -DFLB_OUT_PROMETHEUS_REMOTE_WRITE=On \
+    -DFLB_OUT_LOKI=On \
+    -DFLB_OUT_OPENTELEMETRY=On \
+    -DFLB_OUT_STDOUT=On \
+    -DFLB_OUT_NULL=On \
+    -DFLB_OUT_HTTP=On \
+    .. && \
+    make -j "$(getconf _NPROCESSORS_ONLN)" && \
+    install -m 0755 bin/fluent-bit /fluent-bit/bin/fluent-bit
+
+COPY conf/fluent-bit.conf \
+     conf/parsers.conf \
+     conf/plugins.conf \
+     /fluent-bit/etc/
+COPY LICENSE NOTICE /fluent-bit/
+
+RUN /fluent-bit/bin/fluent-bit -J > /fluent-bit/etc/schema.json
+
+# Extract strictly the runtime shared libraries required by the compiled binary.
+FROM debian:trixie-slim AS deb-extractor
+WORKDIR /tmp
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN apt-get update && \
+    apt-get download \
+    libssl3t64 \
+    libcurl4t64 \
+    libnghttp2-14 \
+    libnghttp3-9 \
+    librtmp1 \
+    libssh2-1t64 \
+    libpsl5t64 \
+    libbrotli1 \
+    libsasl2-2 \
+    libsystemd0 \
+    zlib1g \
+    ca-certificates \
+    libatomic1 \
+    libgcrypt20 \
+    libzstd1 \
+    liblz4-1 \
+    libxxhash0 \
+    libgssapi-krb5-2 \
+    libldap2 \
+    libgpg-error0 \
+    libkrb5-3 \
+    libk5crypto3 \
+    libcom-err2 \
+    libkrb5support0 \
+    libgnutls30t64 \
+    libkeyutils1 \
+    libp11-kit0 \
+    libidn2-0 \
+    libunistring5 \
+    libtasn1-6 \
+    libnettle8t64 \
+    libhogweed6t64 \
+    libgmp10 \
+    libffi8 \
+    liblzma5 \
+    libyaml-0-2 \
+    libcap2 \
+    && mkdir -p /dpkg/var/lib/dpkg/status.d/ \
+    && for deb in *.deb; do \
+         package_name=$(dpkg-deb -I "${deb}" | awk '/^ Package: .*$/ {print $2}'); \
+         dpkg --ctrl-tarfile "$deb" | tar -Oxf - ./control > "/dpkg/var/lib/dpkg/status.d/${package_name}"; \
+         dpkg --extract "$deb" /dpkg || exit 10; \
+       done \
+    && find /dpkg/ -type d -empty -delete \
+    && rm -rf /dpkg/usr/share/doc/
+
+FROM gcr.io/distroless/cc-debian13 AS production
+ARG RELEASE_VERSION
+EXPOSE 2020 4318
+ENV FLUENT_BIT_VERSION=${RELEASE_VERSION}
+LABEL org.opencontainers.image.title="Polyglot Fluent Bit" \
+      org.opencontainers.image.description="Slim Fluent Bit fork with Quadlet cgroups v2 podman_metrics fixes (derived from fluent/fluent-bit)" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${RELEASE_VERSION}" \
+      org.opencontainers.image.source="https://github.com/polyglot-acp/polyglot-fluent-bit" \
+      org.opencontainers.image.base.name="https://github.com/fluent/fluent-bit"
+
+ENTRYPOINT ["/fluent-bit/bin/fluent-bit"]
+CMD ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.conf"]
+
+COPY --from=builder /etc/ssl/certs /etc/ssl/certs
+COPY --from=deb-extractor /dpkg /
+COPY --from=builder /fluent-bit /fluent-bit
