@@ -385,6 +385,125 @@ int get_container_sysfs_subdirectory(struct flb_in_metrics *ctx, flb_sds_t id,
 }
 
 /*
+ * Parse NUL-separated /proc/<pid>/cmdline arguments of a Podman conmon process
+ * to extract exact container ID (-c <id>) and container name (-n <name>).
+ */
+static int parse_conmon_cmdline_buf(const char *buf, size_t nread,
+                                    flb_sds_t *out_id, flb_sds_t *out_name)
+{
+    size_t pos = 0;
+    int expect_id = 0;
+    int expect_name = 0;
+
+    if (buf == NULL || nread == 0) {
+        return -1;
+    }
+
+    while (pos < nread) {
+        const char *arg = buf + pos;
+        size_t arg_len = strnlen(arg, nread - pos);
+
+        if (arg_len > 0) {
+            if (expect_id && arg[0] != '-') {
+                if (out_id != NULL) {
+                    flb_sds_destroy(*out_id);
+                    *out_id = flb_sds_create_len(arg, arg_len);
+                }
+                expect_id = 0;
+            }
+            else if (expect_name && arg[0] != '-') {
+                if (out_name != NULL) {
+                    flb_sds_destroy(*out_name);
+                    *out_name = flb_sds_create_len(arg, arg_len);
+                }
+                expect_name = 0;
+            }
+            else {
+                expect_id = 0;
+                expect_name = 0;
+                if (arg_len == 2 && arg[0] == '-' && arg[1] == 'c') {
+                    expect_id = 1;
+                }
+                else if (arg_len == 2 && arg[0] == '-' && arg[1] == 'n') {
+                    expect_name = 1;
+                }
+            }
+        }
+
+        if (arg_len >= nread - pos) {
+            break;
+        }
+        pos += arg_len + 1;
+    }
+
+    return ((out_id && *out_id) || (out_name && *out_name)) ? 0 : -1;
+}
+
+/*
+ * Inspect sibling conmon cgroup ("runtime/cgroup.procs" on Podman 4.9+ Quadlet
+ * or "conmon/cgroup.procs") under unit_dir and extract container id/name from
+ * /proc/<conmon_pid>/cmdline.
+ */
+int read_conmon_identity(struct flb_in_metrics *ctx, const char *unit_dir,
+                         flb_sds_t *out_id, flb_sds_t *out_name)
+{
+    const char *subdirs[] = { SYSFS_RUNTIME, SYSFS_CONMON };
+    char procs_path[SYSFS_FILE_PATH_SIZE];
+    char cmdline_path[PROCFS_FILE_PATH_SIZE];
+    char buf[CONMON_CMDLINE_MAX_SIZE];
+    uint64_t pid = UINT64_MAX;
+    FILE *fp;
+    size_t nread;
+    size_t i;
+    int n;
+
+    if (out_id != NULL) {
+        *out_id = NULL;
+    }
+    if (out_name != NULL) {
+        *out_name = NULL;
+    }
+    if (ctx == NULL || unit_dir == NULL) {
+        return -1;
+    }
+
+    for (i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+        n = snprintf(procs_path, sizeof(procs_path), "%s/%s/%s",
+                     unit_dir, subdirs[i], V2_SYSFS_FILE_PIDS);
+        if (n < 0 || (size_t) n >= sizeof(procs_path)) {
+            continue;
+        }
+        pid = read_from_file_opt(ctx, procs_path, FLB_FALSE);
+        if (pid != 0 && pid != UINT64_MAX) {
+            break;
+        }
+    }
+
+    if (pid == 0 || pid == UINT64_MAX) {
+        return -1;
+    }
+
+    n = snprintf(cmdline_path, sizeof(cmdline_path), "%s/%" PRIu64 "/%s",
+                 ctx->procfs_path, pid, PROC_CMDLINE_SUFFIX);
+    if (n < 0 || (size_t) n >= sizeof(cmdline_path)) {
+        return -1;
+    }
+
+    fp = fopen(cmdline_path, "rb");
+    if (fp == NULL) {
+        return -1;
+    }
+    nread = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    if (nread == 0) {
+        return -1;
+    }
+    buf[nread] = '\0';
+
+    return parse_conmon_cmdline_buf(buf, nread, out_id, out_name);
+}
+
+/*
  * Read network usage counters for container PID from /proc/<pid>/net/dev.
  */
 int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, uint64_t pid)

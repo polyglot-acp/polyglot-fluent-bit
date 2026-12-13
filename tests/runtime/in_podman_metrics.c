@@ -140,6 +140,18 @@ static int get_gauge_value(flb_ctx_t *ctx, const char *name,
     return -1;
 }
 
+static void write_binary_file(const char *path, const char *data, size_t len)
+{
+    FILE *fp = fopen(path, "wb");
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        if (data != NULL && len > 0) {
+            TEST_CHECK(fwrite(data, 1, len, fp) == len);
+        }
+        fclose(fp);
+    }
+}
+
 static void write_text_file(const char *path, const char *content)
 {
     FILE *fp = fopen(path, "w");
@@ -688,6 +700,209 @@ void flb_test_ipm_stale_container_eviction() {
     rmdir(tmpdir);
 }
 
+void flb_test_ipm_quadlet_sqlite_no_config_json() {
+    char tmpdir[] = "/tmp/flb-podman-sqlite-XXXXXX";
+    char path[512];
+    char cfg_missing[512];
+    double val = 0.0;
+    flb_ctx_t *ctx;
+
+    const char cmdline_fb[] =
+        "/usr/bin/conmon\0--api-version\0001\0-c\0"
+        "6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad\0"
+        "-n\0polyglot-fluent-bit\0--full-attach";
+
+    char *fb_labels[] = {
+        "6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad",
+        "polyglot-fluent-bit",
+        "podman"
+    };
+    char *caddy_labels[] = {
+        "9999999999999999999999999999999999999999999999999999999999999999",
+        "polyglot-caddy",
+        "podman"
+    };
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    write_text_file(path, "cpu memory io pids\n");
+
+    /* Exact Ubuntu 24.04 Podman 4.9 Quadlet layout: no containers.json,
+     * libpod-payload-<id> + sibling runtime/cgroup.procs -> conmon cmdline */
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+
+    /* Container 1: with sibling runtime/cgroup.procs + /proc/200/cmdline */
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/memory.current", tmpdir);
+    write_text_file(path, "6291456\n");
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/memory.stat", tmpdir);
+    write_text_file(path, "anon 5242880\ninactive_file 1048576\n");
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/cpu.stat", tmpdir);
+    write_text_file(path, "usage_usec 3456789\nuser_usec 2000000\n");
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/runtime", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/runtime/cgroup.procs", tmpdir);
+    write_text_file(path, "200\n");
+    snprintf(path, sizeof(path), "%s/200", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/200/cmdline", tmpdir);
+    write_binary_file(path, cmdline_fb, sizeof(cmdline_fb));
+
+    /* Container 2: without conmon runtime/ dir -> fallback name from service unit */
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999/memory.current", tmpdir);
+    write_text_file(path, "12582912\n");
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999/cpu.stat", tmpdir);
+    write_text_file(path, "usage_usec 1500000\n");
+
+    snprintf(cfg_missing, sizeof(cfg_missing), "%s/nonexistent-containers.json", tmpdir);
+
+    ctx = flb_create();
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", cfg_missing,
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, fb_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 6291456.0) < 0.1);
+    TEST_CHECK(get_gauge_value(ctx, "working_set_bytes", 3, fb_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 5242880.0) < 0.1);
+    TEST_CHECK(get_gauge_value(ctx, "rss", 3, fb_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 5242880.0) < 0.1);
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, fb_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 3.456789) < 1e-6);
+
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, caddy_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 12582912.0) < 0.1);
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, caddy_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 1.5) < 1e-6);
+
+    do_destroy(ctx);
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999/cpu.stat", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service/libpod-payload-9999999999999999999999999999999999999999999999999999999999999999", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-caddy.service", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/200/cmdline", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/200", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/runtime/cgroup.procs", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/runtime", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/cpu.stat", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/memory.stat", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service/libpod-payload-6cc59e6fe6263371307ac9ebe6720f1fb9f14903b8d0390b0a73b2cce9499bad", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-fluent-bit.service", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
+void flb_test_ipm_conmon_cmdline_edge_cases() {
+    char tmpdir[] = "/tmp/flb-podman-edge-XXXXXX";
+    char path[512];
+    char cfg_missing[512];
+    double val = 0.0;
+    flb_ctx_t *ctx;
+
+    /* Truncated cmdline ending with "-c" and no trailing NUL or argument */
+    const char bad_cmdline[] = { 'c', 'o', 'n', 'm', 'o', 'n', '\0', '-', 'n', '\0', '-', 'c' };
+    char *fallback_labels[] = {
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "polyglot-o11y",
+        "podman"
+    };
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    write_text_file(path, "cpu memory\n");
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/libpod-payload-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/libpod-payload-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/memory.current", tmpdir);
+    write_text_file(path, "524288\n");
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/runtime", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/runtime/cgroup.procs", tmpdir);
+    write_text_file(path, "300\n");
+    snprintf(path, sizeof(path), "%s/300", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/300/cmdline", tmpdir);
+    write_binary_file(path, bad_cmdline, sizeof(bad_cmdline));
+
+    snprintf(cfg_missing, sizeof(cfg_missing), "%s/nonexistent.json", tmpdir);
+
+    ctx = flb_create();
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", cfg_missing,
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    /* Malformed "-n -c" must not hijack container name; falls back cleanly to service unit name */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, fallback_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 524288.0) < 0.1);
+
+    do_destroy(ctx);
+
+    snprintf(path, sizeof(path), "%s/300/cmdline", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/300", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/runtime/cgroup.procs", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/runtime", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/libpod-payload-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service/libpod-payload-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-o11y.service", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
 TEST_LIST = {
     {"regular", flb_test_ipm_regular},
     {"reversed", flb_test_ipm_reversed},
@@ -702,4 +917,6 @@ TEST_LIST = {
     {"many_containers_dynamic_tokens", flb_test_ipm_many_containers_dynamic_tokens},
     {"empty_config", flb_test_ipm_empty_config},
     {"stale_container_eviction", flb_test_ipm_stale_container_eviction},
+    {"quadlet_sqlite_no_config_json", flb_test_ipm_quadlet_sqlite_no_config_json},
+    {"conmon_cmdline_edge_cases", flb_test_ipm_conmon_cmdline_edge_cases},
     {NULL, NULL}};

@@ -34,6 +34,7 @@
 #include "podman_metrics_config.h"
 
 static int collect_container_data(struct flb_in_metrics *ctx);
+static int discover_containers_from_sysfs(struct flb_in_metrics *ctx);
 static int add_container_to_list(struct flb_in_metrics *ctx, flb_sds_t id, flb_sds_t name, flb_sds_t image_name);
 static int destroy_container_list(struct flb_in_metrics *ctx);
 static void destroy_metric_series(struct flb_in_metrics *ctx);

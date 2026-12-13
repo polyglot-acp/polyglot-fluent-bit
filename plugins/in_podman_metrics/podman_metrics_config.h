@@ -68,11 +68,16 @@
 #define V1_SYSFS_CPU                    "cpuacct"
 #define V1_SYSFS_SYSTEMD                "systemd"
 #define SYSFS_CONTAINER_PREFIX          "libpod"
+#define SYSFS_LIBPOD_PAYLOAD_PREFIX     "libpod-payload-"
+#define SYSFS_LIBPOD_SCOPE_SUFFIX       ".scope"
 #define SYSFS_LIBPOD_PARENT             "libpod_parent"
 #define SYSFS_CONMON                    "conmon"
+#define SYSFS_RUNTIME                   "runtime"
 #define SYSFS_SERVICE_SUFFIX            ".service"
 #define SYSFS_QUADLET_CONTAINER         "container"
 #define SYSFS_QUADLET_UNIT_PREFIX       "container-"
+#define PROC_CMDLINE_SUFFIX             "cmdline"
+#define CONMON_CMDLINE_MAX_SIZE         8192
 
 /* Default podman config file path, in case of not provided one */
 #define PODMAN_CONFIG_DEFAULT_PATH      "/var/lib/containers/storage/overlay-containers/containers.json"

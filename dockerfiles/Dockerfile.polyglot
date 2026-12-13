@@ -148,7 +148,7 @@ LABEL org.opencontainers.image.title="Polyglot Fluent Bit" \
       org.opencontainers.image.base.name="https://github.com/fluent/fluent-bit"
 
 ENTRYPOINT ["/fluent-bit/bin/fluent-bit"]
-CMD ["/fluent-bit/bin/fluent-bit", "-c", "/fluent-bit/etc/fluent-bit.conf"]
+CMD ["-c", "/fluent-bit/etc/fluent-bit.conf"]
 
 COPY --from=builder /etc/ssl/certs /etc/ssl/certs
 COPY --from=deb-extractor /dpkg /

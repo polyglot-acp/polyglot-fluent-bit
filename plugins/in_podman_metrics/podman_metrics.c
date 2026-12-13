@@ -25,6 +25,7 @@
 
 #include <inttypes.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
@@ -224,6 +225,169 @@ static int collect_container_data(struct flb_in_metrics *ctx)
     flb_free(t);
     flb_free(buffer);
     return collected_containers;
+}
+
+static int container_exists_in_list(struct flb_in_metrics *ctx, const char *id, const char *name)
+{
+    struct mk_list *head;
+    struct container *cnt;
+
+    mk_list_foreach(head, &ctx->items) {
+        cnt = mk_list_entry(head, struct container, _head);
+        if (id != NULL && cnt->id != NULL && strcmp(cnt->id, id) == 0) {
+            return FLB_TRUE;
+        }
+        if (name != NULL && cnt->name != NULL && strcmp(cnt->name, name) == 0) {
+            return FLB_TRUE;
+        }
+    }
+    return FLB_FALSE;
+}
+
+/*
+ * Derive a clean container fallback name from a systemd service directory name
+ * (e.g. "polyglot-caddy.service" -> "polyglot-caddy",
+ *  "container-app.service" -> "app").
+ */
+static flb_sds_t derive_name_from_service_dir(const char *parent_dir)
+{
+    const char *base;
+    size_t len;
+    size_t suf_len = sizeof(SYSFS_SERVICE_SUFFIX) - 1;
+    size_t pref_len = sizeof(SYSFS_QUADLET_UNIT_PREFIX) - 1;
+
+    if (parent_dir == NULL) {
+        return NULL;
+    }
+
+    base = strrchr(parent_dir, '/');
+    base = (base != NULL) ? (base + 1) : parent_dir;
+    len = strlen(base);
+    if (len <= suf_len || strcmp(base + (len - suf_len), SYSFS_SERVICE_SUFFIX) != 0) {
+        return NULL;
+    }
+    len -= suf_len;
+
+    if (len > pref_len && strncmp(base, SYSFS_QUADLET_UNIT_PREFIX, pref_len) == 0) {
+        base += pref_len;
+        len -= pref_len;
+    }
+
+    if (len == 0) {
+        return NULL;
+    }
+    return flb_sds_create_len(base, len);
+}
+
+/*
+ * Discover active Podman containers directly from collected cgroup directories
+ * and sibling conmon /proc/<pid>/cmdline metadata when overlay-containers/
+ * containers.json is absent (Podman 4.9+/5.x SQLite storage backend).
+ */
+static int discover_containers_from_sysfs(struct flb_in_metrics *ctx)
+{
+    struct mk_list *head;
+    struct sysfs_path *pth;
+    int discovered = 0;
+
+    mk_list_foreach(head, &ctx->sysfs_items) {
+        const char *slash;
+        const char *leaf;
+        flb_sds_t parent_dir = NULL;
+        flb_sds_t conmon_id = NULL;
+        flb_sds_t conmon_name = NULL;
+        flb_sds_t id = NULL;
+        flb_sds_t name = NULL;
+
+        pth = mk_list_entry(head, struct sysfs_path, _head);
+        if (pth->path == NULL) {
+            continue;
+        }
+
+        slash = strrchr(pth->path, '/');
+        if (slash == NULL || *(slash + 1) == '\0') {
+            continue;
+        }
+        leaf = slash + 1;
+        parent_dir = flb_sds_create_len(pth->path, (size_t) (slash - pth->path));
+        if (!parent_dir) {
+            flb_errno();
+            continue;
+        }
+
+        if (name_starts_with(leaf, SYSFS_LIBPOD_PAYLOAD_PREFIX) == 0) {
+            const char *raw_id = leaf + (sizeof(SYSFS_LIBPOD_PAYLOAD_PREFIX) - 1);
+            if (*raw_id != '\0') {
+                id = flb_sds_create(raw_id);
+            }
+            read_conmon_identity(ctx, parent_dir, &conmon_id, &conmon_name);
+            if (conmon_id != NULL && flb_sds_len(conmon_id) > 0) {
+                flb_sds_destroy(id);
+                id = conmon_id;
+                conmon_id = NULL;
+            }
+            if (conmon_name != NULL && flb_sds_len(conmon_name) > 0) {
+                name = conmon_name;
+                conmon_name = NULL;
+            }
+            else {
+                name = derive_name_from_service_dir(parent_dir);
+            }
+        }
+        else if (strcmp(leaf, SYSFS_QUADLET_CONTAINER) == 0) {
+            read_conmon_identity(ctx, parent_dir, &conmon_id, &conmon_name);
+            if (conmon_id != NULL && flb_sds_len(conmon_id) > 0) {
+                id = conmon_id;
+                conmon_id = NULL;
+            }
+            if (conmon_name != NULL && flb_sds_len(conmon_name) > 0) {
+                name = conmon_name;
+                conmon_name = NULL;
+            }
+            else {
+                name = derive_name_from_service_dir(parent_dir);
+            }
+            if (id == NULL && name != NULL) {
+                id = flb_sds_create(name);
+            }
+        }
+        else if (name_starts_with(leaf, SYSFS_CONTAINER_PREFIX "-") == 0) {
+            const char *raw_id = leaf + (sizeof(SYSFS_CONTAINER_PREFIX) - 1) + 1;
+            size_t id_len = strlen(raw_id);
+            size_t scope_len = sizeof(SYSFS_LIBPOD_SCOPE_SUFFIX) - 1;
+            if (id_len > scope_len &&
+                strcmp(raw_id + (id_len - scope_len), SYSFS_LIBPOD_SCOPE_SUFFIX) == 0) {
+                id_len -= scope_len;
+            }
+            if (id_len > 0) {
+                id = flb_sds_create_len(raw_id, id_len);
+                name = flb_sds_create_len(raw_id, id_len);
+            }
+        }
+
+        if (id != NULL && flb_sds_len(id) > 0 && name == NULL) {
+            name = flb_sds_create(id);
+        }
+
+        if (id != NULL && name != NULL &&
+            flb_sds_len(id) > 0 && flb_sds_len(name) > 0 &&
+            container_exists_in_list(ctx, id, name) == FLB_FALSE) {
+            if (add_container_to_list(ctx, id, name, "podman") == 0) {
+                flb_plg_debug(ctx->ins, "Discovered Podman container from cgroups: name=%s id=%s",
+                              name, id);
+                discovered++;
+            }
+        }
+
+        flb_sds_destroy(conmon_id);
+        flb_sds_destroy(conmon_name);
+        flb_sds_destroy(id);
+        flb_sds_destroy(name);
+        flb_sds_destroy(parent_dir);
+    }
+
+    flb_plg_debug(ctx->ins, "Discovered %d containers from sysfs cgroups", discovered);
+    return discovered;
 }
 
 /*
@@ -511,14 +675,23 @@ static int scrape_metrics(struct flb_config *config, struct flb_in_metrics *ctx)
         return -1;
     }
 
-    if (collect_container_data(ctx) == -1) {
-        flb_plg_error(ctx->ins, "Could not collect container ids");
-        return -1;
-    }
-
     if (collect_sysfs_directories(ctx, ctx->sysfs_path) == -1) {
         flb_plg_error(ctx->ins, "Could not collect sysfs data");
         return -1;
+    }
+
+    if (access(ctx->config, F_OK) == 0) {
+        if (collect_container_data(ctx) == -1) {
+            flb_plg_error(ctx->ins, "Could not collect container ids");
+            return -1;
+        }
+    }
+    else {
+        if (discover_containers_from_sysfs(ctx) <= 0) {
+            flb_plg_warn(ctx->ins, "Failed to open %s and no Podman cgroups discovered under %s",
+                         ctx->config, ctx->sysfs_path);
+            return -1;
+        }
     }
 
     if (ctx->cgroup_version == CGROUP_V1) {

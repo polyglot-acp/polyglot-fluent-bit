@@ -49,6 +49,8 @@ void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, const char *name,
 
 int get_container_sysfs_subdirectory(struct flb_in_metrics *ctx, flb_sds_t id,
                                      flb_sds_t name, flb_sds_t subsystem, flb_sds_t *path);
+int read_conmon_identity(struct flb_in_metrics *ctx, const char *unit_dir,
+                         flb_sds_t *out_id, flb_sds_t *out_name);
 int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, uint64_t pid);
 
 int collect_sysfs_directories(struct flb_in_metrics *ctx, const char *name);

@@ -20,7 +20,10 @@ All modifications are licensed under the Apache License, Version 2.0:
    - Fixed out-of-bounds flb_sds_len() read on dirent->d_name in
      name_starts_with().
    - Added Podman Quadlet (--cgroups=split) systemd unit cgroup discovery
-     (<unit>.service/container) alongside classic libpod-* scopes.
+     (libpod-payload-<id> and <unit>.service/container) alongside classic
+     libpod-* scopes, plus configless cgroup + conmon /proc/<pid>/cmdline
+     auto-discovery for Podman 4.9+/5.x SQLite storage backends without
+     overlay-containers/containers.json.
    - Fixed cgroups v2 CPU counter conversion (microseconds / 1e6 as double vs.
      cgroups v1 nanoseconds / 1e9 as double).
    - Added cgroups v2 memory.stat anonymous RSS ("anon") support,
