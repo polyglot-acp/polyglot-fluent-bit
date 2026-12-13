@@ -4,12 +4,12 @@
 # Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
 #   Slim linux/amd64 distroless production build tailored for Polyglot telemetry
 #   (node_exporter_metrics, patched podman_metrics, systemd, opentelemetry, loki,
-#   prometheus_remote_write, prometheus_scrape) with LICENSE & NOTICE bundled.
+#   prometheus_remote_write, prometheus_scrape) with ccache support and
+#   Apache-2.0 LICENSE & NOTICE bundled.
 
 ARG RELEASE_VERSION=5.2.2-polyglot
 
-FROM debian:trixie-slim AS builder
-ARG RELEASE_VERSION
+FROM debian:trixie-slim AS builder-env
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN mkdir -p /fluent-bit/bin /fluent-bit/etc /fluent-bit/log
@@ -18,6 +18,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
+    ccache \
     curl \
     flex \
     bison \
@@ -33,11 +34,24 @@ RUN apt-get update && \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Standalone source build stage (for manual `docker build -f dockerfiles/Dockerfile.polyglot .`).
+FROM builder-env AS builder
+ENV PATH="/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    CCACHE_DIR=/root/.ccache \
+    CCACHE_MAXSIZE=512M \
+    CCACHE_BASEDIR=/src/fluent-bit \
+    CCACHE_SLOPPINESS=time_macros
+
 WORKDIR /src/fluent-bit
 COPY . ./
 
 WORKDIR /src/fluent-bit/build
-RUN cmake \
+RUN --mount=type=cache,id=polyglot-flb-ccache-amd64,target=/root/.ccache \
+    cmake \
+    -DCMAKE_C_COMPILER=/usr/bin/gcc \
+    -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     -DFLB_RELEASE=On \
     -DFLB_SIMD=On \
     -DFLB_JEMALLOC=On \
@@ -52,8 +66,6 @@ RUN cmake \
     -DFLB_LUAJIT=Off \
     -DFLB_KAFKA=Off \
     -DFLB_STREAM_PROCESSOR=Off \
-    -DFLB_OUT_KAFKA=Off \
-    -DFLB_OUT_PGSQL=Off \
     -DFLB_IN_NODE_EXPORTER_METRICS=On \
     -DFLB_IN_PODMAN_METRICS=On \
     -DFLB_IN_SYSTEMD=On \
@@ -74,6 +86,7 @@ RUN cmake \
     -DFLB_OUT_HTTP=On \
     .. && \
     make -j "$(getconf _NPROCESSORS_ONLN)" && \
+    ccache -s && \
     install -m 0755 bin/fluent-bit /fluent-bit/bin/fluent-bit
 
 COPY conf/fluent-bit.conf \
@@ -136,7 +149,8 @@ RUN apt-get update && \
     && find /dpkg/ -type d -empty -delete \
     && rm -rf /dpkg/usr/share/doc/
 
-FROM gcr.io/distroless/cc-debian13 AS production
+# Shared distroless runtime base (cached across builds via GHA Buildx cache).
+FROM gcr.io/distroless/cc-debian13 AS runtime-base
 ARG RELEASE_VERSION
 EXPOSE 2020 4318
 ENV FLUENT_BIT_VERSION=${RELEASE_VERSION}
@@ -150,6 +164,13 @@ LABEL org.opencontainers.image.title="Polyglot Fluent Bit" \
 ENTRYPOINT ["/fluent-bit/bin/fluent-bit"]
 CMD ["-c", "/fluent-bit/etc/fluent-bit.conf"]
 
-COPY --from=builder /etc/ssl/certs /etc/ssl/certs
+COPY --from=builder-env /etc/ssl/certs /etc/ssl/certs
 COPY --from=deb-extractor /dpkg /
+
+# Fast CI packaging target accepting a ccache-compiled /fluent-bit bundle via `--build-context prebuilt=...`.
+FROM runtime-base AS production-prebuilt
+COPY --from=prebuilt / /fluent-bit/
+
+# Default standalone production target.
+FROM runtime-base AS production
 COPY --from=builder /fluent-bit /fluent-bit

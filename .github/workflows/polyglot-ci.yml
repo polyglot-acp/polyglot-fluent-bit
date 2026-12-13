@@ -28,13 +28,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake flex bison pkg-config \
+            build-essential ccache cmake flex bison pkg-config \
             libssl-dev libsystemd-dev zlib1g-dev libyaml-dev
 
+      - name: Set up ccache (ASan + UBSan)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: flb-asan-${{ runner.os }}
+          max-size: 512M
+          verbose: 1
+
       - name: Build flb-rt-in_podman_metrics with ASan + UBSan
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: time_macros
         run: |
           cmake -S . -B build-asan \
             -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=/usr/bin/gcc \
+            -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DFLB_JEMALLOC=Off \
@@ -67,12 +81,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake flex bison pkg-config \
+            build-essential ccache cmake flex bison pkg-config \
             libssl-dev libsystemd-dev zlib1g-dev libyaml-dev
 
+      - name: Set up ccache (Release + jemalloc)
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: flb-jemalloc-${{ runner.os }}
+          max-size: 512M
+          verbose: 1
+
       - name: Build flb-rt-in_podman_metrics with jemalloc (production allocator)
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: time_macros
         run: |
+          export PATH="/usr/lib/ccache:${PATH}"
           cmake -S . -B build-jemalloc \
+            -DCMAKE_C_COMPILER=/usr/bin/gcc \
+            -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DFLB_RELEASE=On \
             -DFLB_JEMALLOC=On \
             -DFLB_SHARED_LIB=Off \
@@ -111,16 +140,109 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build local image for smoke test
+      - name: Restore cross-runner Docker ccache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/flb-docker-ccache
+          key: flb-docker-ccache-amd64-${{ hashFiles('CMakeLists.txt', 'dockerfiles/Dockerfile.polyglot', 'plugins/in_podman_metrics/**') }}-${{ github.run_id }}
+          restore-keys: |
+            flb-docker-ccache-amd64-${{ hashFiles('CMakeLists.txt', 'dockerfiles/Dockerfile.polyglot', 'plugins/in_podman_metrics/**') }}-
+            flb-docker-ccache-amd64-
+
+      - name: Build cached Debian 13 builder-env image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: dockerfiles/Dockerfile.polyglot
+          target: builder-env
+          platforms: linux/amd64
+          load: true
+          tags: polyglot-flb-builder-env:ci
+          cache-from: type=gha,scope=builder-env
+          cache-to: type=gha,mode=max,scope=builder-env
+
+      - name: Compile Fluent Bit inside Debian 13 builder-env with cross-runner ccache
+        run: |
+          mkdir -p /tmp/flb-docker-ccache /tmp/flb-out
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e PATH="/usr/lib/ccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            -e CCACHE_DIR=/ccache \
+            -e CCACHE_MAXSIZE=512M \
+            -e CCACHE_BASEDIR=/src/fluent-bit \
+            -e CCACHE_SLOPPINESS=time_macros \
+            -v "${GITHUB_WORKSPACE}:/src/fluent-bit" \
+            -v "/tmp/flb-docker-ccache:/ccache" \
+            -v "/tmp/flb-out:/out" \
+            polyglot-flb-builder-env:ci \
+            bash -euo pipefail -c '
+              git config --global --add safe.directory /src/fluent-bit
+              ccache --zero-stats
+              mkdir -p /tmp/build /out/bin /out/etc /out/log
+              cmake -S /src/fluent-bit -B /tmp/build \
+                -DCMAKE_C_COMPILER=/usr/bin/gcc \
+                -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                -DFLB_RELEASE=On \
+                -DFLB_SIMD=On \
+                -DFLB_JEMALLOC=On \
+                -DFLB_TLS=On \
+                -DFLB_SHARED_LIB=Off \
+                -DFLB_EXAMPLES=Off \
+                -DFLB_HTTP_SERVER=On \
+                -DFLB_METRICS=On \
+                -DFLB_LOG_NO_CONTROL_CHARS=On \
+                -DFLB_MINIMAL=On \
+                -DFLB_WASM=Off \
+                -DFLB_LUAJIT=Off \
+                -DFLB_KAFKA=Off \
+                -DFLB_STREAM_PROCESSOR=Off \
+                -DFLB_IN_NODE_EXPORTER_METRICS=On \
+                -DFLB_IN_PODMAN_METRICS=On \
+                -DFLB_IN_SYSTEMD=On \
+                -DFLB_IN_OPENTELEMETRY=On \
+                -DFLB_IN_PROMETHEUS_SCRAPE=On \
+                -DFLB_IN_FLUENTBIT_METRICS=On \
+                -DFLB_IN_TAIL=On \
+                -DFLB_IN_HTTP=On \
+                -DFLB_FILTER_MODIFY=On \
+                -DFLB_FILTER_RECORD_MODIFIER=On \
+                -DFLB_FILTER_PARSER=On \
+                -DFLB_FILTER_GREP=On \
+                -DFLB_OUT_PROMETHEUS_REMOTE_WRITE=On \
+                -DFLB_OUT_LOKI=On \
+                -DFLB_OUT_OPENTELEMETRY=On \
+                -DFLB_OUT_STDOUT=On \
+                -DFLB_OUT_NULL=On \
+                -DFLB_OUT_HTTP=On
+              cmake --build /tmp/build -j "$(nproc)"
+              ccache --show-stats
+              install -m 0755 /tmp/build/bin/fluent-bit /out/bin/fluent-bit
+              cp /src/fluent-bit/conf/fluent-bit.conf \
+                 /src/fluent-bit/conf/parsers.conf \
+                 /src/fluent-bit/conf/plugins.conf \
+                 /out/etc/
+              cp /src/fluent-bit/LICENSE /src/fluent-bit/NOTICE /out/
+              /out/bin/fluent-bit -J > /out/etc/schema.json
+            '
+
+      - name: Assemble distroless image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: dockerfiles/Dockerfile.polyglot
+          target: production-prebuilt
+          build-contexts: |
+            prebuilt=/tmp/flb-out
           platforms: linux/amd64
           load: true
           tags: polyglot-fluent-bit:ci-smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=builder-env
+            type=gha,scope=runtime-base
+          cache-to: type=gha,mode=max,scope=runtime-base
 
       - name: Smoke test distroless binary and registered plugins
         run: |
@@ -140,10 +262,14 @@ jobs:
         with:
           context: .
           file: dockerfiles/Dockerfile.polyglot
+          target: production-prebuilt
+          build-contexts: |
+            prebuilt=/tmp/flb-out
           platforms: linux/amd64
           push: true
           tags: |
             ghcr.io/polyglot-acp/polyglot-fluent-bit:latest
             ghcr.io/polyglot-acp/polyglot-fluent-bit:sha-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=builder-env
+            type=gha,scope=runtime-base
