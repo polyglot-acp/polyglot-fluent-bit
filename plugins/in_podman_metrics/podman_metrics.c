@@ -686,12 +686,17 @@ static int scrape_metrics(struct flb_config *config, struct flb_in_metrics *ctx)
             return -1;
         }
     }
-    else {
+    else if (ctx->discover_from_cgroups || ctx->podman_config_path == NULL) {
         if (discover_containers_from_sysfs(ctx) <= 0) {
             flb_plg_warn(ctx->ins, "Failed to open %s and no Podman cgroups discovered under %s",
                          ctx->config, ctx->sysfs_path);
             return -1;
         }
+    }
+    else {
+        flb_plg_warn(ctx->ins, "Failed to open %s", ctx->config);
+        flb_plg_error(ctx->ins, "Could not collect container ids");
+        return -1;
     }
 
     if (ctx->cgroup_version == CGROUP_V1) {

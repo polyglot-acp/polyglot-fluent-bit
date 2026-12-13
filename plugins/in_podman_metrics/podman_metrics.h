@@ -83,6 +83,11 @@ static struct flb_config_map config_map[] = {
      0, FLB_TRUE, offsetof(struct flb_in_metrics, procfs_path),
      "Path to proc subsystem directory"
     },
+    {
+     FLB_CONFIG_MAP_BOOL, "discover_from_cgroups", "false",
+     0, FLB_TRUE, offsetof(struct flb_in_metrics, discover_from_cgroups),
+     "Discover running Podman containers from cgroups and conmon cmdline when containers.json is absent"
+    },
 
     /* EOF */
     {0}

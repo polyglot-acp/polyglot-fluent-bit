@@ -208,6 +208,7 @@ struct flb_in_metrics {
     /* config map options */
     int scrape_on_start;
     int scrape_interval;
+    int discover_from_cgroups;
     flb_sds_t podman_config_path;
 
     /* container list */
