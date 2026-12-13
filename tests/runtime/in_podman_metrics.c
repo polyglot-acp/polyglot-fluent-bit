@@ -15,19 +15,37 @@
  *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
+ *
+ *  Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+ *  - Added runtime tests for Podman Quadlet (--cgroups=split), cgroups v2 CPU
+ *    microsecond floating-point conversion, cgroups v2 anon RSS & working-set
+ *    memory, cgroups v1 CPU precision, dynamic jsmn token scaling (80+
+ *    containers), empty config handling, and stale container eviction.
  */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <fluent-bit.h>
 #include "flb_tests_runtime.h"
 
-#define DPATH_PODMAN_REGULAR        FLB_TESTS_DATA_PATH "/data/podman/regular"
-#define DPATH_PODMAN_REVERSED       FLB_TESTS_DATA_PATH "/data/podman/reversed"
-#define DPATH_PODMAN_NO_CONFIG      FLB_TESTS_DATA_PATH "/data/podman/no_config"
-#define DPATH_PODMAN_GARBAGE_CONFIG FLB_TESTS_DATA_PATH "/data/podman/garbage_config"
-#define DPATH_PODMAN_NO_SYSFS       FLB_TESTS_DATA_PATH "/data/podman/no_sysfs"
-#define DPATH_PODMAN_NO_PROC        FLB_TESTS_DATA_PATH "/data/podman/no_proc"
-#define DPATH_PODMAN_GARBAGE        FLB_TESTS_DATA_PATH "/data/podman/garbage"
-#define DPATH_PODMAN_CGROUP_V2      FLB_TESTS_DATA_PATH "/data/podman/cgroupv2"
+static double abs_diff(double a, double b)
+{
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+#define DPATH_PODMAN_REGULAR          FLB_TESTS_DATA_PATH "/data/podman/regular"
+#define DPATH_PODMAN_REVERSED         FLB_TESTS_DATA_PATH "/data/podman/reversed"
+#define DPATH_PODMAN_NO_CONFIG        FLB_TESTS_DATA_PATH "/data/podman/no_config"
+#define DPATH_PODMAN_GARBAGE_CONFIG   FLB_TESTS_DATA_PATH "/data/podman/garbage_config"
+#define DPATH_PODMAN_NO_SYSFS         FLB_TESTS_DATA_PATH "/data/podman/no_sysfs"
+#define DPATH_PODMAN_NO_PROC          FLB_TESTS_DATA_PATH "/data/podman/no_proc"
+#define DPATH_PODMAN_GARBAGE          FLB_TESTS_DATA_PATH "/data/podman/garbage"
+#define DPATH_PODMAN_CGROUP_V2        FLB_TESTS_DATA_PATH "/data/podman/cgroupv2"
+#define DPATH_PODMAN_QUADLET_V2       FLB_TESTS_DATA_PATH "/data/podman/quadlet_cgroupv2"
 
 
 int check_metric(flb_ctx_t *ctx, char *name) {
@@ -76,6 +94,62 @@ int metric_exists(flb_ctx_t *ctx, char *name) {
         }
     }
     return FLB_FALSE;
+}
+
+static int get_counter_value(flb_ctx_t *ctx, const char *name,
+                             int label_count, char **labels, double *out_val)
+{
+    struct mk_list *head;
+    struct cfl_list *inner_head;
+    struct flb_input_instance *i_ins;
+    struct cmt_counter *counter;
+
+    mk_list_foreach(head, &ctx->config->inputs) {
+        i_ins = mk_list_entry(head, struct flb_input_instance, _head);
+        cfl_list_foreach(inner_head, &i_ins->cmt->counters) {
+            counter = cfl_list_entry(inner_head, struct cmt_counter, _head);
+            if (strcmp(name, counter->opts.name) == 0) {
+                if (cmt_counter_get_val(counter, label_count, labels, out_val) == 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static int get_gauge_value(flb_ctx_t *ctx, const char *name,
+                           int label_count, char **labels, double *out_val)
+{
+    struct mk_list *head;
+    struct cfl_list *inner_head;
+    struct flb_input_instance *i_ins;
+    struct cmt_gauge *gauge;
+
+    mk_list_foreach(head, &ctx->config->inputs) {
+        i_ins = mk_list_entry(head, struct flb_input_instance, _head);
+        cfl_list_foreach(inner_head, &i_ins->cmt->gauges) {
+            gauge = cfl_list_entry(inner_head, struct cmt_gauge, _head);
+            if (strcmp(name, gauge->opts.name) == 0) {
+                if (cmt_gauge_get_val(gauge, label_count, labels, out_val) == 0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static void write_text_file(const char *path, const char *content)
+{
+    FILE *fp = fopen(path, "w");
+    TEST_CHECK(fp != NULL);
+    if (fp != NULL) {
+        if (content != NULL && *content != '\0') {
+            fputs(content, fp);
+        }
+        fclose(fp);
+    }
 }
 
 void do_create(flb_ctx_t *ctx, char *system, ...)
@@ -241,6 +315,379 @@ void flb_test_ipm_cgroupv2() {
     do_destroy(ctx);
 }
 
+void flb_test_ipm_quadlet_cgroupv2() {
+    flb_ctx_t *ctx = flb_create();
+    double val = 0.0;
+
+    char *server_labels[] = {
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "polyglot-server-blue",
+        "ghcr.io/polyglot-acp/polyglot-server:relay"
+    };
+    char *server_eth0_labels[] = {
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "polyglot-server-blue",
+        "ghcr.io/polyglot-acp/polyglot-server:relay",
+        "eth0"
+    };
+    char *server_veth_labels[] = {
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        "polyglot-server-blue",
+        "ghcr.io/polyglot-acp/polyglot-server:relay",
+        "veth0a"
+    };
+    char *caddy_labels[] = {
+        "2222222222222222222222222222222222222222222222222222222222222222",
+        "polyglot-caddy",
+        "docker.io/library/caddy:2-alpine"
+    };
+    char *stopped_labels[] = {
+        "3333333333333333333333333333333333333333333333333333333333333333",
+        "polyglot-server-green",
+        "ghcr.io/polyglot-acp/polyglot-server:relay"
+    };
+
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", DPATH_PODMAN_QUADLET_V2 "/config.json",
+            "scrape_on_start", "true",
+            "path.sysfs", DPATH_PODMAN_QUADLET_V2,
+            "path.procfs", DPATH_PODMAN_QUADLET_V2,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    /* polyglot-server-blue: Quadlet split cgroup, arbitrary JSON key order, nested decoy keys */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 24117248.0) < 0.1);
+
+    TEST_CHECK(get_gauge_value(ctx, "rss", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 20971520.0) < 0.1);
+
+    TEST_CHECK(get_gauge_value(ctx, "working_set_bytes", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 20971520.0) < 0.1);
+
+    /* cgroups v2 cpu.stat uses microseconds -> exact floating-point seconds */
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 12.345678) < 1e-6);
+
+    TEST_CHECK(get_counter_value(ctx, "user_seconds_total", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 9.876543) < 1e-6);
+
+    TEST_CHECK(get_counter_value(ctx, "read_bytes_total", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 4096.0) < 0.1);
+
+    TEST_CHECK(get_counter_value(ctx, "write_bytes_total", 3, server_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 8192.0) < 0.1);
+
+    /* network eth0 collected; virtual veth0a excluded */
+    TEST_CHECK(get_counter_value(ctx, "receive_bytes_total", 4, server_eth0_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 123456.0) < 0.1);
+    TEST_CHECK(get_counter_value(ctx, "receive_bytes_total", 4, server_veth_labels, &val) != 0);
+
+    /* polyglot-caddy */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, caddy_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 18874368.0) < 0.1);
+
+    TEST_CHECK(get_gauge_value(ctx, "working_set_bytes", 3, caddy_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 17825792.0) < 0.1);
+
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, caddy_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 2.5) < 1e-6);
+
+    /* stopped container must not appear */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, stopped_labels, &val) != 0);
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, stopped_labels, &val) != 0);
+
+    do_destroy(ctx);
+}
+
+void flb_test_ipm_cgroupv1_cpu_precision() {
+    char tmpdir[] = "/tmp/flb-podman-v1-XXXXXX";
+    char path[512];
+    double val = 0.0;
+    flb_ctx_t *ctx;
+    char *labels[] = {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "legacy-v1-app",
+        "alpine:3.21"
+    };
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    write_text_file(path,
+        "[{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+        "\"names\":[\"legacy-v1-app\"],"
+        "\"metadata\":\"{\\\"image-name\\\":\\\"alpine:3.21\\\"}\"}]");
+
+    snprintf(path, sizeof(path), "%s/memory", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/memory/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/memory/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/memory.usage_in_bytes", tmpdir);
+    write_text_file(path, "1048576\n");
+
+    snprintf(path, sizeof(path), "%s/cpuacct", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cpuacct.usage", tmpdir);
+    write_text_file(path, "1500000000\n");
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cpuacct.usage_user", tmpdir);
+    write_text_file(path, "750000000\n");
+
+    ctx = flb_create();
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", path,
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    /* cgroups v1 cpuacct.usage is in nanoseconds -> 1.5s and 0.75s */
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 1.5) < 1e-6);
+
+    TEST_CHECK(get_counter_value(ctx, "user_seconds_total", 3, labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 0.75) < 1e-6);
+
+    do_destroy(ctx);
+
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cpuacct.usage_user", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/cpuacct.usage", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/cpuacct/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/cpuacct", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/memory/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/memory.usage_in_bytes", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/memory/libpod-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/memory", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
+void flb_test_ipm_many_containers_dynamic_tokens() {
+    char tmpdir[] = "/tmp/flb-podman-many-XXXXXX";
+    char path[512];
+    FILE *fp;
+    int i;
+    double val = 0.0;
+    flb_ctx_t *ctx;
+    char *target_labels[] = {
+        "0000000000000000000000000000000000000000000000000000000000000079",
+        "polyglot-worker-79",
+        "ghcr.io/polyglot-acp/worker:79"
+    };
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    write_text_file(path, "cpu memory\n");
+
+    /* Generate 80 containers (~5000+ JSON tokens, exceeding legacy JSON_TOKENS=2048) */
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    fp = fopen(path, "w");
+    TEST_CHECK(fp != NULL);
+    fputs("[", fp);
+    for (i = 0; i < 80; i++) {
+        if (i > 0) {
+            fputs(",", fp);
+        }
+        fprintf(fp,
+            "{\"id\":\"000000000000000000000000000000000000000000000000000000000000%04d\","
+            "\"names\":[\"polyglot-worker-%d\"],"
+            "\"image\":\"sha256:%04d\","
+            "\"layer\":\"layer-%04d\","
+            "\"metadata\":\"{\\\"image-name\\\":\\\"ghcr.io/polyglot-acp/worker:%d\\\"}\","
+            "\"flags\":{\"a\":\"1\",\"b\":\"2\",\"c\":\"3\",\"d\":\"4\"}}",
+            i, i, i, i, i);
+    }
+    fputs("]\n", fp);
+    fclose(fp);
+
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container/memory.current", tmpdir);
+    write_text_file(path, "8388608\n");
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container/cpu.stat", tmpdir);
+    write_text_file(path, "usage_usec 4200000\n");
+
+    ctx = flb_create();
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", path,
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, target_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 8388608.0) < 0.1);
+    TEST_CHECK(get_counter_value(ctx, "usage_seconds_total", 3, target_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 4.2) < 1e-6);
+
+    do_destroy(ctx);
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container/cpu.stat", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service/container", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-worker-79.service", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
+void flb_test_ipm_empty_config() {
+    char tmpdir[] = "/tmp/flb-podman-empty-XXXXXX";
+    char path[512];
+    flb_ctx_t *ctx;
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    write_text_file(path, "");
+
+    ctx = flb_create();
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", path,
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+    TEST_CHECK(metric_exists(ctx, "usage_bytes") == FLB_FALSE);
+    do_destroy(ctx);
+
+    unlink(path);
+    rmdir(tmpdir);
+}
+
+void flb_test_ipm_stale_container_eviction() {
+    char tmpdir[] = "/tmp/flb-podman-swap-XXXXXX";
+    char path[512];
+    double val = 0.0;
+    flb_ctx_t *ctx;
+    char *blue_labels[] = {
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "polyglot-server-blue",
+        "ghcr.io/polyglot-acp/polyglot-server:relay"
+    };
+    char *green_labels[] = {
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "polyglot-server-green",
+        "ghcr.io/polyglot-acp/polyglot-server:relay"
+    };
+
+    TEST_CHECK(mkdtemp(tmpdir) != NULL);
+
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    write_text_file(path, "cpu memory\n");
+
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    write_text_file(path,
+        "[{\"id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\","
+        "\"names\":[\"polyglot-server-blue\"],"
+        "\"metadata\":\"{\\\"image-name\\\":\\\"ghcr.io/polyglot-acp/polyglot-server:relay\\\"}\"}]");
+
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service/container", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service/container/memory.current", tmpdir);
+    write_text_file(path, "16777216\n");
+
+    ctx = flb_create();
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    do_create(ctx,
+            "podman_metrics",
+            "path.config", path,
+            "scrape_interval", "2",
+            "scrape_on_start", "true",
+            "path.sysfs", tmpdir,
+            "path.procfs", tmpdir,
+            NULL);
+    TEST_CHECK(flb_start(ctx) == 0);
+    sleep(1);
+
+    /* Scrape 1: blue active */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, blue_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 16777216.0) < 0.1);
+
+    /* Simulate Blue/Green swap: remove blue cgroup, activate green */
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service/container/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service/container", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-blue.service", tmpdir);
+    rmdir(path);
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service/container", tmpdir);
+    TEST_CHECK(mkdir(path, 0755) == 0);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service/container/memory.current", tmpdir);
+    write_text_file(path, "20971520\n");
+
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    write_text_file(path,
+        "[{\"id\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\","
+        "\"names\":[\"polyglot-server-green\"],"
+        "\"metadata\":\"{\\\"image-name\\\":\\\"ghcr.io/polyglot-acp/polyglot-server:relay\\\"}\"}]");
+
+    /* Wait for next 2s interval scrape */
+    sleep(3);
+
+    /* Scrape 2: blue evicted, green active */
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, blue_labels, &val) != 0);
+    TEST_CHECK(get_counter_value(ctx, "usage_bytes", 3, green_labels, &val) == 0);
+    TEST_CHECK(abs_diff(val, 20971520.0) < 0.1);
+
+    do_destroy(ctx);
+
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service/container/memory.current", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service/container", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice/polyglot-server-green.service", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/system.slice", tmpdir);
+    rmdir(path);
+    snprintf(path, sizeof(path), "%s/cgroup.controllers", tmpdir);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/config.json", tmpdir);
+    unlink(path);
+    rmdir(tmpdir);
+}
+
 TEST_LIST = {
     {"regular", flb_test_ipm_regular},
     {"reversed", flb_test_ipm_reversed},
@@ -250,4 +697,9 @@ TEST_LIST = {
     {"no_proc_data", flb_test_ipm_no_proc},
     {"garbage_data", flb_test_ipm_garbage},
     {"cgroup_v2", flb_test_ipm_cgroupv2},
+    {"quadlet_cgroup_v2", flb_test_ipm_quadlet_cgroupv2},
+    {"cgroup_v1_cpu_precision", flb_test_ipm_cgroupv1_cpu_precision},
+    {"many_containers_dynamic_tokens", flb_test_ipm_many_containers_dynamic_tokens},
+    {"empty_config", flb_test_ipm_empty_config},
+    {"stale_container_eviction", flb_test_ipm_stale_container_eviction},
     {NULL, NULL}};

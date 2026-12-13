@@ -15,7 +15,16 @@
  *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
+ *
+ *  Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+ *  - Dynamic two-pass jsmn token allocation and per-object container JSON parsing.
+ *  - Fixed cgroups v2 CPU microsecond-to-seconds double conversion (1e6 vs v1 1e9).
+ *  - Fixed empty-file buffer leak, flb_free allocator matching, and init error cleanup.
+ *  - Added container_memory_working_set_bytes gauge export.
  */
+
+#include <inttypes.h>
+#include <string.h>
 
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
@@ -30,116 +39,151 @@
 #include "podman_metrics_data.h"
 
 /*
- * Collect information about podman containers (ID and Name) from podman configuration
- * file (default is /var/lib/containers/storage/overlay-containers/containers.json).
- * Since flb_jsmn library show JSON as a tree, search for objects with parent 0 (objects
- * that are children to root array, and in them, search for ID and name (which is also
- * an array.
+ * Collect information about podman containers (ID, Name, Image) from podman
+ * storage JSON (default: /var/lib/containers/storage/overlay-containers/containers.json).
+ * Uses two-pass dynamic jsmn parsing and inspects each top-level container object
+ * independently so arbitrary key order, nested keys, or large container counts
+ * are handled safely without leaking state across entries.
  */
 static int collect_container_data(struct flb_in_metrics *ctx)
 {
-    /* Buffers for reading data from JSON */
-    char *buffer;
-    flb_sds_t name = NULL;
-    flb_sds_t id = NULL;
-    flb_sds_t image_name = NULL;
-    flb_sds_t metadata = NULL;
-    char *metadata_token_start;
-    char *metadata_token_stop;
-    int metadata_token_size;
-
-    int ret;
-    int array_id;
-    int r, i, j;
-    size_t read_bytes = 0;
-    int collected_containers = 0;
-    int token_len;
-
+    char *buffer = NULL;
     jsmn_parser p;
-    jsmntok_t t[JSON_TOKENS];
+    jsmntok_t *t = NULL;
+    size_t read_bytes = 0;
+    int token_count;
+    int r;
+    int i;
+    int k;
+    int j;
+    int collected_containers = 0;
 
-    flb_utils_read_file(ctx->config, &buffer, &read_bytes);
-    if (!read_bytes) {
+    if (flb_utils_read_file(ctx->config, &buffer, &read_bytes) != 0 || !buffer) {
         flb_plg_warn(ctx->ins, "Failed to open %s", ctx->config);
         return -1;
     }
-    buffer[read_bytes] = 0;
+
+    if (read_bytes == 0) {
+        flb_plg_warn(ctx->ins, "Empty config file %s", ctx->config);
+        flb_free(buffer);
+        return -1;
+    }
+
+    buffer[read_bytes] = '\0';
     flb_plg_debug(ctx->ins, "Read %zu bytes", read_bytes);
 
     jsmn_init(&p);
-    r = jsmn_parse(&p, buffer, strlen(buffer), t, sizeof(t) / sizeof(t[0]));
-    if (r < 0) {
-        flb_plg_warn(ctx->ins, "Failed to parse JSON %d: %s", r, buffer);
-        free(buffer);
+    token_count = jsmn_parse(&p, buffer, read_bytes, NULL, 0);
+    if (token_count < 0) {
+        flb_plg_warn(ctx->ins, "Failed to parse JSON %d: %s", token_count, buffer);
+        flb_free(buffer);
+        return -1;
+    }
+
+    if (token_count < 1) {
+        flb_plg_warn(ctx->ins, "Expected array at the json root");
+        flb_free(buffer);
+        return -1;
+    }
+
+    t = flb_calloc((size_t) token_count, sizeof(jsmntok_t));
+    if (!t) {
+        flb_errno();
+        flb_free(buffer);
+        return -1;
+    }
+
+    jsmn_init(&p);
+    r = jsmn_parse(&p, buffer, read_bytes, t, (unsigned int) token_count);
+    if (r < 1 || t[0].type != JSMN_ARRAY) {
+        flb_plg_warn(ctx->ins, "Expected array at the json root");
+        flb_free(t);
+        flb_free(buffer);
         return -1;
     }
 
     flb_plg_debug(ctx->ins, "Got %d nested tokens", t[0].size);
 
-    if (r < 1 || t[0].type != JSMN_ARRAY) {
-        flb_plg_warn(ctx->ins, "Expected array at the json root");
-        free(buffer);
-        return -1;
-    }
+    for (i = 1; i < r; i++) {
+        if (t[i].parent != 0 || t[i].type != JSMN_OBJECT) {
+            continue;
+        }
 
-    /* Every field we look for is followed by its value token, so stop at r - 1 */
-    for (i=0; i<r-1; i++) {
-        if (t[i].type == JSMN_STRING) {
-            if (sizeof(JSON_FIELD_ID)-1 == t[i].end - t[i].start &&
-                strncmp(buffer + t[i].start, JSON_FIELD_ID, t[i].end - t[i].start) == 0) {
-                token_len = t[i + 1].end - t[i + 1].start;
+        flb_sds_t id = NULL;
+        flb_sds_t name = NULL;
+        flb_sds_t image_name = NULL;
+        flb_sds_t metadata = NULL;
+        int obj_end = t[i].end;
+
+        for (k = i + 1; k < r && t[k].start < obj_end; k++) {
+            int key_len;
+            int val_len;
+
+            if (t[k].parent != i || t[k].type != JSMN_STRING || k + 1 >= r) {
+                continue;
+            }
+            if (t[k].end < t[k].start) {
+                continue;
+            }
+            key_len = t[k].end - t[k].start;
+
+            if (key_len == (int) (sizeof(JSON_FIELD_ID) - 1) &&
+                strncmp(buffer + t[k].start, JSON_FIELD_ID, key_len) == 0 &&
+                t[k + 1].type == JSMN_STRING &&
+                t[k + 1].end >= t[k + 1].start) {
+                val_len = t[k + 1].end - t[k + 1].start;
                 flb_sds_destroy(id);
-                id = flb_sds_create_len(buffer + t[i+1].start, token_len);
+                id = flb_sds_create_len(buffer + t[k + 1].start, val_len);
                 if (!id) {
                     flb_errno();
                     continue;
                 }
                 flb_plg_trace(ctx->ins, "Found id %s", id);
             }
-            else if (sizeof(JSON_FIELD_NAMES)-1 == t[i].end - t[i].start &&
-                     strncmp(buffer + t[i].start, JSON_FIELD_NAMES, t[i].end - t[i].start) == 0) {
-                array_id = i + 1;
-                if (t[array_id].type == JSMN_ARRAY) {
-                    j = array_id + 1;
-                    while (j < r && t[j].parent == array_id)
-                    {
-                        token_len = t[j].end - t[j].start;
+            else if (key_len == (int) (sizeof(JSON_FIELD_NAMES) - 1) &&
+                     strncmp(buffer + t[k].start, JSON_FIELD_NAMES, key_len) == 0 &&
+                     t[k + 1].type == JSMN_ARRAY) {
+                int array_id = k + 1;
+                j = array_id + 1;
+                while (j < r && t[j].parent == array_id) {
+                    if (t[j].type == JSMN_STRING && t[j].end >= t[j].start) {
+                        val_len = t[j].end - t[j].start;
                         flb_sds_destroy(name);
-                        name = flb_sds_create_len(buffer + t[j].start, token_len);
+                        name = flb_sds_create_len(buffer + t[j].start, val_len);
                         if (!name) {
                             flb_errno();
                             break;
                         }
                         flb_plg_trace(ctx->ins, "Found name %s", name);
-                        j++;
                     }
+                    j++;
                 }
             }
-            else if (sizeof(JSON_FIELD_METADATA)-1 == t[i].end - t[i].start &&
-                strncmp(buffer + t[i].start, JSON_FIELD_METADATA, t[i].end - t[i].start) == 0) {
-                if (!id || !name) {
-                    flb_plg_debug(ctx->ins, "skipping container without id or name");
-                    continue;
-                }
+            else if (key_len == (int) (sizeof(JSON_FIELD_METADATA) - 1) &&
+                     strncmp(buffer + t[k].start, JSON_FIELD_METADATA, key_len) == 0 &&
+                     t[k + 1].type == JSMN_STRING &&
+                     t[k + 1].end >= t[k + 1].start) {
+                char *metadata_token_start;
+                char *metadata_token_stop = NULL;
 
-                token_len = t[i + 1].end - t[i + 1].start;
+                val_len = t[k + 1].end - t[k + 1].start;
                 flb_sds_destroy(metadata);
-                metadata = flb_sds_create_len(buffer + t[i+1].start, token_len);
+                metadata = flb_sds_create_len(buffer + t[k + 1].start, val_len);
                 if (!metadata) {
                     flb_errno();
                     continue;
                 }
 
-                metadata_token_stop = NULL;
                 metadata_token_start = strstr(metadata, JSON_SUBFIELD_IMAGE_NAME);
                 if (metadata_token_start) {
-                    /* start right after the key: the value can be empty */
                     metadata_token_stop = strstr(metadata_token_start +
                                                  JSON_SUBFIELD_SIZE_IMAGE_NAME, "\\\"");
                 }
-                if (metadata_token_start && metadata_token_stop) {
-                    metadata_token_size = metadata_token_stop - metadata_token_start - JSON_SUBFIELD_SIZE_IMAGE_NAME;
-
+                if (metadata_token_start && metadata_token_stop &&
+                    metadata_token_stop >= metadata_token_start + JSON_SUBFIELD_SIZE_IMAGE_NAME) {
+                    size_t metadata_token_size = (size_t) (metadata_token_stop -
+                                                           metadata_token_start -
+                                                           JSON_SUBFIELD_SIZE_IMAGE_NAME);
                     flb_sds_destroy(image_name);
                     image_name = flb_sds_create_len(metadata_token_start +
                                                     JSON_SUBFIELD_SIZE_IMAGE_NAME,
@@ -148,38 +192,48 @@ static int collect_container_data(struct flb_in_metrics *ctx)
                         flb_errno();
                         continue;
                     }
-
                     flb_plg_trace(ctx->ins, "Found image name %s", image_name);
-                    ret = add_container_to_list(ctx, id, name, image_name);
-                }
-                else {
-                    flb_plg_warn(ctx->ins, "Image name was not found for %s", id);
-                    ret = add_container_to_list(ctx, id, name, "unknown");
-                }
-                if (ret == 0) {
-                    collected_containers++;
                 }
             }
         }
+
+        if (id && name && flb_sds_len(id) > 0 && flb_sds_len(name) > 0) {
+            int ret;
+            if (image_name) {
+                ret = add_container_to_list(ctx, id, name, image_name);
+            }
+            else {
+                flb_plg_debug(ctx->ins, "Image name was not found for %s", id);
+                ret = add_container_to_list(ctx, id, name, "unknown");
+            }
+            if (ret == 0) {
+                collected_containers++;
+            }
+        }
+        else {
+            flb_plg_debug(ctx->ins, "skipping container without id or name");
+        }
+
+        flb_sds_destroy(id);
+        flb_sds_destroy(name);
+        flb_sds_destroy(image_name);
+        flb_sds_destroy(metadata);
     }
 
     flb_plg_debug(ctx->ins, "Collected %d containers from podman config file", collected_containers);
-    flb_sds_destroy(id);
-    flb_sds_destroy(name);
-    flb_sds_destroy(image_name);
-    flb_sds_destroy(metadata);
-    free(buffer);
+    flb_free(t);
+    flb_free(buffer);
     return collected_containers;
 }
 
 /*
- * Create structure instance based on previously found id, name and image name. Set all its values (like
- * memory or cpu to UINT64_MAX, in case it won't be found later. This function also adds this structure
- * to internal list, so it can be found by iteration later on.
+ * Create structure instance based on previously found id, name and image name.
+ * Set all metrics to UINT64_MAX sentinel until populated from cgroups/procfs.
  */
 static int add_container_to_list(struct flb_in_metrics *ctx, flb_sds_t id, flb_sds_t name, flb_sds_t image_name)
 {
     struct container *cnt;
+
     cnt = flb_malloc(sizeof(struct container));
     if (!cnt) {
         flb_errno();
@@ -200,6 +254,7 @@ static int add_container_to_list(struct flb_in_metrics *ctx, flb_sds_t id, flb_s
     cnt->memory_usage = UINT64_MAX;
     cnt->memory_max_usage = UINT64_MAX;
     cnt->memory_limit = UINT64_MAX;
+    cnt->memory_working_set = UINT64_MAX;
     cnt->rss = UINT64_MAX;
     cnt->cpu_user = UINT64_MAX;
     cnt->cpu = UINT64_MAX;
@@ -215,7 +270,7 @@ static int add_container_to_list(struct flb_in_metrics *ctx, flb_sds_t id, flb_s
 }
 
 /*
- * Iterate over container list and remove collected data
+ * Iterate over container list and remove collected data.
  */
 static int destroy_container_list(struct flb_in_metrics *ctx)
 {
@@ -229,7 +284,7 @@ static int destroy_container_list(struct flb_in_metrics *ctx)
 
     mk_list_foreach_safe(head, tmp, &ctx->items) {
         cnt = mk_list_entry(head, struct container, _head);
-        flb_plg_debug(ctx->ins, "Destroying container data (id: %s, name: %s", cnt->id, cnt->name);
+        flb_plg_debug(ctx->ins, "Destroying container data (id: %s, name: %s)", cnt->id, cnt->name);
 
         flb_sds_destroy(cnt->id);
         flb_sds_destroy(cnt->name);
@@ -246,7 +301,7 @@ static int destroy_container_list(struct flb_in_metrics *ctx)
 
     mk_list_foreach_safe(head, tmp, &ctx->sysfs_items) {
         pth = mk_list_entry(head, struct sysfs_path, _head);
-        flb_plg_trace(ctx->ins, "Destroying sysfs data (name: %s", pth->path);
+        flb_plg_trace(ctx->ins, "Destroying sysfs data (name: %s)", pth->path);
         flb_sds_destroy(pth->path);
         mk_list_del(&pth->_head);
         flb_free(pth);
@@ -254,30 +309,34 @@ static int destroy_container_list(struct flb_in_metrics *ctx)
     return 0;
 }
 
-
 /*
- * Create counter for given metric name, using name, image name and value as counter labels. Counters
- * are created per counter name, so they are "shared" between multiple containers - counter
- * name remains the same, only labels like ID are changed.
- * This function creates counter only once per counter name - every next call only sets counter
- * value for specific labels.
+ * Create or update a CMetrics counter for a container metric.
+ * CPU usage counters are converted to floating-point seconds according to the
+ * active cgroup hierarchy unit (cgroups v2 uses microseconds; v1 uses nanoseconds).
  */
 static int create_counter(struct flb_in_metrics *ctx, struct cmt_counter **counter, flb_sds_t id, flb_sds_t name, flb_sds_t image_name, flb_sds_t metric_prefix,
                           flb_sds_t *fields, flb_sds_t metric_name, flb_sds_t description, flb_sds_t interface, uint64_t value)
 {
     flb_sds_t *labels;
-    uint64_t fvalue = value;
-
+    double metric_value = (double) value;
     int label_count;
+
     if (value == UINT64_MAX) {
         flb_plg_debug(ctx->ins, "Ignoring invalid counter for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         return -1;
     }
 
     if (strcmp(metric_name, COUNTER_CPU) == 0 || strcmp(metric_name, COUNTER_CPU_USER) == 0) {
-        fvalue = fvalue / 1000000000;
-        flb_plg_trace(ctx->ins, "Converting %s from nanoseconds to seconds (%lu -> %lu)", metric_name, value, fvalue);
-
+        if (ctx->cgroup_version == CGROUP_V2) {
+            metric_value = (double) value / 1000000.0;
+            flb_plg_trace(ctx->ins, "Converting %s from microseconds to seconds (%" PRIu64 " -> %.6f)",
+                          metric_name, value, metric_value);
+        }
+        else {
+            metric_value = (double) value / 1000000000.0;
+            flb_plg_trace(ctx->ins, "Converting %s from nanoseconds to seconds (%" PRIu64 " -> %.6f)",
+                          metric_name, value, metric_value);
+        }
     }
 
     labels = (char *[]){id, name, image_name, interface};
@@ -288,16 +347,18 @@ static int create_counter(struct flb_in_metrics *ctx, struct cmt_counter **count
         label_count = 4;
     }
 
-    /* if counter was not yet created, it means that this function is called for the first time per counter type */
     if (*counter == NULL) {
         flb_plg_debug(ctx->ins, "Creating counter for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         *counter = cmt_counter_create(ctx->ins->cmt, COUNTER_PREFIX, metric_prefix, metric_name, description, label_count, fields);
+        if (*counter == NULL) {
+            flb_plg_warn(ctx->ins, "Failed to create counter for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
+            return -1;
+        }
     }
 
-    /* Allow setting value that is not grater that current one (if, for example, memory usage stays exactly the same) */
     cmt_counter_allow_reset(*counter);
-    flb_plg_debug(ctx->ins, "Set counter for %s, %s_%s_%s: %lu", name, COUNTER_PREFIX, metric_prefix, metric_name, fvalue);
-    if (cmt_counter_set(*counter, cfl_time_now(), fvalue, label_count, labels) == -1) {
+    flb_plg_debug(ctx->ins, "Set counter for %s, %s_%s_%s: %.6f", name, COUNTER_PREFIX, metric_prefix, metric_name, metric_value);
+    if (cmt_counter_set(*counter, cfl_time_now(), metric_value, label_count, labels) == -1) {
         flb_plg_warn(ctx->ins, "Failed to set counter for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         return -1;
     }
@@ -305,17 +366,16 @@ static int create_counter(struct flb_in_metrics *ctx, struct cmt_counter **count
 }
 
 /*
- * Create gauge for given metric name, using name, image name and value as counter labels. Gauges
- * are created per counter name, so they are "shared" between multiple containers - counter
- * name remains the same, only labels like ID are changed.
- * This function creates gauge only once per counter name - every next call only sets gauge
- * value for specific labels.
+ * Create or update a CMetrics gauge for a container metric.
  */
 static int create_gauge(struct flb_in_metrics *ctx, struct cmt_gauge **gauge, flb_sds_t id, flb_sds_t name, flb_sds_t image_name, flb_sds_t metric_prefix,
-                          flb_sds_t *fields, flb_sds_t metric_name, flb_sds_t description, flb_sds_t interface, uint64_t value)
+                        flb_sds_t *fields, flb_sds_t metric_name, flb_sds_t description, flb_sds_t interface, uint64_t value)
 {
     flb_sds_t *labels;
     int label_count;
+
+    (void) interface;
+
     if (value == UINT64_MAX) {
         flb_plg_debug(ctx->ins, "Ignoring invalid gauge for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         return -1;
@@ -324,14 +384,17 @@ static int create_gauge(struct flb_in_metrics *ctx, struct cmt_gauge **gauge, fl
     labels = (char *[]){id, name, image_name};
     label_count = 3;
 
-    /* if gauge was not yet created, it means that this function is called for the first time per counter type */
     if (*gauge == NULL) {
         flb_plg_debug(ctx->ins, "Creating gauge for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         *gauge = cmt_gauge_create(ctx->ins->cmt, COUNTER_PREFIX, metric_prefix, metric_name, description, label_count, fields);
+        if (*gauge == NULL) {
+            flb_plg_warn(ctx->ins, "Failed to create gauge for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
+            return -1;
+        }
     }
 
-    flb_plg_debug(ctx->ins, "Set gauge for %s, %s_%s_%s: %lu", name, COUNTER_PREFIX, metric_prefix, metric_name, value);
-    if (cmt_gauge_set(*gauge, cfl_time_now(), value, label_count, labels) == -1) {
+    flb_plg_debug(ctx->ins, "Set gauge for %s, %s_%s_%s: %" PRIu64, name, COUNTER_PREFIX, metric_prefix, metric_name, value);
+    if (cmt_gauge_set(*gauge, cfl_time_now(), (double) value, label_count, labels) == -1) {
         flb_plg_warn(ctx->ins, "Failed to set gauge for %s, %s_%s_%s", name, COUNTER_PREFIX, metric_prefix, metric_name);
         return -1;
     }
@@ -339,23 +402,49 @@ static int create_gauge(struct flb_in_metrics *ctx, struct cmt_gauge **gauge, fl
 }
 
 /*
- * Call create_counter for every counter type defined in this plugin.
- *
- * Currently supported counters are:
- * - container_memory_usage_bytes
- * - container_memory_max_usage_bytes
- * - container_memory_rss
- * - container_spec_memory_limit_bytes
- * - container_cpu_user_seconds_total
- * - container_cpu_usage_seconds_total
- * - container_network_receive_bytes_total
- * - container_network_receive_errors_total
- * - container_network_transmit_bytes_total
- * - container_network_transmit_errors_total
- * - container_disk_read_bytes_total
- * - container_disk_write_bytes_total
- * - container_disk_reads_total
- * - container_disk_writes_total
+ * Destroy previously registered podman metric series before rebuilding them
+ * for the current active container set. This prevents stopped/replaced
+ * containers (such as blue/green slots) from leaking stale series indefinitely.
+ */
+static void destroy_metric_series(struct flb_in_metrics *ctx)
+{
+    struct cmt_counter **counters[] = {
+        &ctx->c_memory_usage,
+        &ctx->c_memory_max_usage,
+        &ctx->c_memory_limit,
+        &ctx->c_cpu_user,
+        &ctx->c_cpu,
+        &ctx->c_disk_read_bytes,
+        &ctx->c_disk_write_bytes,
+        &ctx->c_disk_reads,
+        &ctx->c_disk_writes,
+        &ctx->rx_bytes,
+        &ctx->rx_errors,
+        &ctx->tx_bytes,
+        &ctx->tx_errors,
+    };
+    struct cmt_gauge **gauges[] = {
+        &ctx->g_rss,
+        &ctx->g_memory_working_set,
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(counters) / sizeof(counters[0]); i++) {
+        if (*counters[i] != NULL) {
+            cmt_counter_destroy(*counters[i]);
+            *counters[i] = NULL;
+        }
+    }
+    for (i = 0; i < sizeof(gauges) / sizeof(gauges[0]); i++) {
+        if (*gauges[i] != NULL) {
+            cmt_gauge_destroy(*gauges[i]);
+            *gauges[i] = NULL;
+        }
+    }
+}
+
+/*
+ * Emit all counters and gauges collected in the current scrape pass.
  */
 static int create_counters(struct flb_in_metrics *ctx)
 {
@@ -366,8 +455,9 @@ static int create_counters(struct flb_in_metrics *ctx)
     struct mk_list *inner_head;
     struct mk_list *inner_tmp;
 
-    mk_list_foreach_safe(head, tmp, &ctx->items)
-    {
+    destroy_metric_series(ctx);
+
+    mk_list_foreach_safe(head, tmp, &ctx->items) {
         cnt = mk_list_entry(head, struct container, _head);
         create_counter(ctx, &ctx->c_memory_usage, cnt->id, cnt->name, cnt->image_name, COUNTER_MEMORY_PREFIX, FIELDS_METRIC, COUNTER_MEMORY_USAGE,
                        DESCRIPTION_MEMORY_USAGE, NULL, cnt->memory_usage);
@@ -377,6 +467,8 @@ static int create_counters(struct flb_in_metrics *ctx)
                        DESCRIPTION_MEMORY_LIMIT, NULL, cnt->memory_limit);
         create_gauge(ctx, &ctx->g_rss, cnt->id, cnt->name, cnt->image_name, COUNTER_MEMORY_PREFIX, FIELDS_METRIC, GAUGE_MEMORY_RSS,
                      DESCRIPTION_MEMORY_RSS, NULL, cnt->rss);
+        create_gauge(ctx, &ctx->g_memory_working_set, cnt->id, cnt->name, cnt->image_name, COUNTER_MEMORY_PREFIX, FIELDS_METRIC, GAUGE_MEMORY_WORKING_SET,
+                     DESCRIPTION_MEMORY_WORKING_SET, NULL, cnt->memory_working_set);
         create_counter(ctx, &ctx->c_cpu_user, cnt->id, cnt->name, cnt->image_name, COUNTER_CPU_PREFIX, FIELDS_METRIC, COUNTER_CPU_USER,
                        DESCRIPTION_CPU_USER, NULL, cnt->cpu_user);
         create_counter(ctx, &ctx->c_cpu, cnt->id, cnt->name, cnt->image_name, COUNTER_CPU_PREFIX, FIELDS_METRIC, COUNTER_CPU,
@@ -389,8 +481,7 @@ static int create_counters(struct flb_in_metrics *ctx)
                        DESCRIPTION_DISK_READS, NULL, cnt->disk_reads);
         create_counter(ctx, &ctx->c_disk_writes, cnt->id, cnt->name, cnt->image_name, COUNTER_DISK_PREFIX, FIELDS_METRIC, COUNTER_DISK_WRITES,
                        DESCRIPTION_DISK_WRITES, NULL, cnt->disk_writes);
-        mk_list_foreach_safe(inner_head, inner_tmp, &cnt->net_data)
-        {
+        mk_list_foreach_safe(inner_head, inner_tmp, &cnt->net_data) {
             iface = mk_list_entry(inner_head, struct net_iface, _head);
             create_counter(ctx, &ctx->rx_bytes, cnt->id, cnt->name, cnt->image_name, COUNTER_NETWORK_PREFIX, FIELDS_METRIC_WITH_IFACE, COUNTER_RX_BYTES,
                            DESCRIPTION_RX_BYTES, iface->name, iface->rx_bytes);
@@ -405,12 +496,15 @@ static int create_counters(struct flb_in_metrics *ctx)
     return 0;
 }
 
-/* Main function. Destroy (optionally) previous data, gather container data and
- * create counters.
+/*
+ * Main scrape routine: clear previous scrape lists, gather container metadata
+ * and cgroup/procfs stats, then update and append CMetrics.
  */
 static int scrape_metrics(struct flb_config *config, struct flb_in_metrics *ctx)
 {
     uint64_t start_ts = cfl_time_now();
+
+    (void) config;
     flb_plg_debug(ctx->ins, "Starting to scrape podman metrics");
     if (destroy_container_list(ctx) == -1) {
         flb_plg_error(ctx->ins, "Could not destroy previous container data");
@@ -422,8 +516,7 @@ static int scrape_metrics(struct flb_config *config, struct flb_in_metrics *ctx)
         return -1;
     }
 
-    if (collect_sysfs_directories(ctx, ctx->sysfs_path) == -1)
-    {
+    if (collect_sysfs_directories(ctx, ctx->sysfs_path) == -1) {
         flb_plg_error(ctx->ins, "Could not collect sysfs data");
         return -1;
     }
@@ -451,26 +544,22 @@ static int scrape_metrics(struct flb_config *config, struct flb_in_metrics *ctx)
         return -1;
     }
 
-    flb_plg_info(ctx->ins, "Scraping metrics took %luns", cfl_time_now() - start_ts);
+    flb_plg_info(ctx->ins, "Scraping metrics took %" PRIu64 "ns", cfl_time_now() - start_ts);
     return 0;
 }
 
-/*
- * Call scrape_metrics function every `scrape interval`.
- */
 static int cb_metrics_collect_runtime(struct flb_input_instance *ins, struct flb_config *config, void *in_context)
 {
+    (void) ins;
     return scrape_metrics(config, in_context);
 }
 
-/*
- * Initialize plugin, setup config file path and (optionally) scrape container
- * data (if `scrape_at_start` is set).
- */
 static int in_metrics_init(struct flb_input_instance *in, struct flb_config *config, void *data)
 {
     struct flb_in_metrics *ctx;
     int coll_fd_runtime;
+
+    (void) data;
 
     ctx = flb_calloc(1, sizeof(struct flb_in_metrics));
     if (!ctx) {
@@ -478,33 +567,13 @@ static int in_metrics_init(struct flb_input_instance *in, struct flb_config *con
     }
     ctx->ins = in;
 
-    ctx->c_memory_usage = NULL;
-    ctx->c_memory_max_usage = NULL;
-    ctx->g_rss = NULL;
-    ctx->c_memory_limit = NULL;
-    ctx->c_cpu_user = NULL;
-    ctx->c_cpu = NULL;
-    ctx->c_disk_read_bytes = NULL;
-    ctx->c_disk_write_bytes = NULL;
-    ctx->c_disk_reads = NULL;
-    ctx->c_disk_writes = NULL;
-    ctx->rx_bytes = NULL;
-    ctx->rx_errors = NULL;
-    ctx->tx_bytes = NULL;
-    ctx->tx_errors = NULL;
+    mk_list_init(&ctx->items);
+    mk_list_init(&ctx->sysfs_items);
 
     if (flb_input_config_map_set(in, (void *) ctx) == -1) {
         flb_free(ctx);
         return -1;
     }
-
-    flb_input_set_context(in, ctx);
-    coll_fd_runtime = flb_input_set_collector_time(in, cb_metrics_collect_runtime, ctx->scrape_interval, 0, config);
-    if (coll_fd_runtime == -1) {
-        flb_plg_error(ctx->ins, "Could not set collector for podman metrics plugin");
-        return -1;
-    }
-    ctx->coll_fd_runtime = coll_fd_runtime;
 
     if (ctx->podman_config_path) {
         flb_plg_info(ctx->ins, "Using config file %s", ctx->podman_config_path);
@@ -515,6 +584,23 @@ static int in_metrics_init(struct flb_input_instance *in, struct flb_config *con
         ctx->config = flb_sds_create(PODMAN_CONFIG_DEFAULT_PATH);
     }
 
+    if (!ctx->config) {
+        flb_errno();
+        flb_free(ctx);
+        return -1;
+    }
+
+    flb_input_set_context(in, ctx);
+    coll_fd_runtime = flb_input_set_collector_time(in, cb_metrics_collect_runtime, ctx->scrape_interval, 0, config);
+    if (coll_fd_runtime == -1) {
+        flb_plg_error(ctx->ins, "Could not set collector for podman metrics plugin");
+        flb_sds_destroy(ctx->config);
+        flb_input_set_context(in, NULL);
+        flb_free(ctx);
+        return -1;
+    }
+    ctx->coll_fd_runtime = coll_fd_runtime;
+
     if (get_cgroup_version(ctx) == CGROUP_V2) {
         flb_plg_info(ctx->ins, "Detected cgroups v2");
         ctx->cgroup_version = CGROUP_V2;
@@ -524,20 +610,9 @@ static int in_metrics_init(struct flb_input_instance *in, struct flb_config *con
         ctx->cgroup_version = CGROUP_V1;
     }
 
-    mk_list_init(&ctx->items);
-    mk_list_init(&ctx->sysfs_items);
-
     if (ctx->scrape_interval >= 2 && ctx->scrape_on_start) {
         flb_plg_info(ctx->ins, "Generating podman metrics (initial scrape)");
         if (scrape_metrics(config, ctx) == -1) {
-            /*
-             * A failed initial scrape is not a reason to abort startup: the
-             * usual cause is that the podman config file does not exist yet
-             * (podman has not run, or its storage is not mounted), which is a
-             * transient condition. The interval collector retries and the same
-             * failure is only a warning there, so keep the plugin alive rather
-             * than failing init, which would take down the whole engine.
-             */
             flb_plg_warn(ctx->ins, "Initial scrape failed, retrying in %i seconds",
                          ctx->scrape_interval);
         }
@@ -548,12 +623,11 @@ static int in_metrics_init(struct flb_input_instance *in, struct flb_config *con
     return 0;
 }
 
-/*
- * Function called at plugin exit - destroy collected container data list.
- */
 static int in_metrics_exit(void *data, struct flb_config *config)
 {
     struct flb_in_metrics *ctx = data;
+
+    (void) config;
 
     if (!ctx) {
         return 0;
@@ -565,20 +639,18 @@ static int in_metrics_exit(void *data, struct flb_config *config)
     return 0;
 }
 
-/*
- * Function called at plugin pause.
- */
 static void in_metrics_pause(void *data, struct flb_config *config)
 {
     struct flb_in_metrics *ctx = data;
+
+    (void) config;
     flb_input_collector_pause(ctx->coll_fd_runtime, ctx->ins);
 }
 
-/*
- * Function called at plugin resume.
- */
 static void in_metrics_resume(void *data, struct flb_config *config)
 {
     struct flb_in_metrics *ctx = data;
+
+    (void) config;
     flb_input_collector_resume(ctx->coll_fd_runtime, ctx->ins);
 }

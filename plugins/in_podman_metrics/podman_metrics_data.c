@@ -15,7 +15,22 @@
  *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
+ *
+ *  Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+ *  - Fixed invalid free of interior strsep pointer and getline/allocator mismatches.
+ *  - Fixed out-of-bounds flb_sds_len() read on dirent->d_name in name_starts_with().
+ *  - Added Podman Quadlet (--cgroups=split) systemd unit cgroup discovery and lookup.
+ *  - Added cgroups v2 memory.stat anonymous RSS ("anon"), working-set computation,
+ *    strict strtoull bounds checks, recursion depth limits, and "max" limit handling.
  */
+
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <fluent-bit/flb_input_plugin.h>
 #include <fluent-bit/flb_config.h>
@@ -28,121 +43,230 @@
 #include "podman_metrics_data.h"
 #include "podman_metrics_config.h"
 
-/*
- * Read uint64_t value from given path. If this function fails, it
- * returns UINT64_MAX, which will be later interpeted as invalid counter value
- * (it cannot return 0, because it is a valid value for counter
- */
-uint64_t read_from_file(struct flb_in_metrics *ctx, flb_sds_t path)
+static int parse_strict_u64(const char *str, uint64_t *out)
 {
-    int c;
-    uint64_t value = UINT64_MAX;
-    FILE *fp;
+    char *end = NULL;
+    unsigned long long parsed;
 
-    fp = fopen(path, "r");
-    if (!fp) {
-        flb_plg_warn(ctx->ins, "Failed to read %s", path);
-        return value;
+    if (str == NULL || *str == '\0' || *str == '-') {
+        return -1;
     }
 
-    c = fscanf(fp, "%lu", &value);
-    fclose(fp);
-    if (c != 1) {
-        flb_plg_warn(ctx->ins, "Failed to read a number from %s", path);
-        return value;
+    errno = 0;
+    parsed = strtoull(str, &end, 10);
+    if (errno == ERANGE || end == str) {
+        return -1;
     }
-    return value;
+    while (*end != '\0' && isspace((unsigned char) *end)) {
+        end++;
+    }
+    if (*end != '\0' || parsed == UINT64_MAX) {
+        return -1;
+    }
+
+    *out = (uint64_t) parsed;
+    return 0;
+}
+
+static int add_sysfs_item(struct flb_in_metrics *ctx, const char *item_path)
+{
+    struct sysfs_path *pth;
+
+    pth = flb_malloc(sizeof(struct sysfs_path));
+    if (!pth) {
+        flb_errno();
+        return -1;
+    }
+
+    pth->path = flb_sds_create(item_path);
+    if (!pth->path) {
+        flb_errno();
+        flb_free(pth);
+        return -1;
+    }
+
+    flb_plg_debug(ctx->ins, "Collected sysfs directory: %s", pth->path);
+    mk_list_add(&pth->_head, &ctx->sysfs_items);
+    return 0;
 }
 
 /*
- * Read uint64_t value from given path. Check for key: <VALUE> and return it. 
- * If this function fails, it
- * returns UINT64_MAX, which will be later interpeted as invalid counter value
- * (it cannot return 0, because it is a valid value for counter
+ * Read uint64_t value from the first line of given path. If this function fails,
+ * it returns UINT64_MAX, which is treated as an invalid/unset metric value.
  */
-uint64_t read_key_value_from_file(struct flb_in_metrics *ctx, flb_sds_t path, flb_sds_t key)
+uint64_t read_from_file_opt(struct flb_in_metrics *ctx, const char *path, int warn_on_missing)
 {
+    char buf[64];
+    char *p;
+    char *end;
     uint64_t value = UINT64_MAX;
     FILE *fp;
-    flb_sds_t line  = NULL;
-    flb_sds_t field = NULL;
-    flb_sds_t line2 = NULL;
-    size_t len = 0;
-    ssize_t read = 0;
-    int key_found = 0;
+
+    if (path == NULL) {
+        return UINT64_MAX;
+    }
 
     fp = fopen(path, "r");
     if (!fp) {
-        flb_plg_warn(ctx->ins, "Failed to read %s", path);
-        return value;
+        if (warn_on_missing) {
+            flb_plg_warn(ctx->ins, "Failed to read %s", path);
+        }
+        else {
+            flb_plg_debug(ctx->ins, "Optional file unavailable: %s", path);
+        }
+        return UINT64_MAX;
     }
 
-    while ((read = getline(&line, &len, fp)) != -1) {
-        line2 = line;
+    p = fgets(buf, sizeof(buf), fp);
+    fclose(fp);
+    if (!p) {
+        if (warn_on_missing) {
+            flb_plg_warn(ctx->ins, "Failed to read a number from %s", path);
+        }
+        return UINT64_MAX;
+    }
 
-        while( (field = strsep(&line2, " :")) != NULL ) {
-            if( *field == '\0' ) {
+    while (*p != '\0' && isspace((unsigned char) *p)) {
+        p++;
+    }
+    end = p + strlen(p);
+    while (end > p && isspace((unsigned char) *(end - 1))) {
+        *(--end) = '\0';
+    }
+
+    if (strcmp(p, "max") == 0) {
+        flb_plg_debug(ctx->ins, "Unlimited value 'max' in %s", path);
+        return UINT64_MAX;
+    }
+
+    if (parse_strict_u64(p, &value) != 0) {
+        if (warn_on_missing) {
+            flb_plg_warn(ctx->ins, "Failed to read a number from %s", path);
+        }
+        return UINT64_MAX;
+    }
+
+    return value;
+}
+
+uint64_t read_from_file(struct flb_in_metrics *ctx, const char *path)
+{
+    return read_from_file_opt(ctx, path, FLB_TRUE);
+}
+
+/*
+ * Read uint64_t value from given path for a "<key> <value>" or "<key>:<value>"
+ * line. Returns UINT64_MAX if the file or key cannot be read.
+ */
+uint64_t read_key_value_from_file_opt(struct flb_in_metrics *ctx, const char *path,
+                                      const char *key, int warn_on_missing)
+{
+    uint64_t value = UINT64_MAX;
+    FILE *fp;
+    char *line = NULL;
+    char *cursor = NULL;
+    char *field = NULL;
+    size_t len = 0;
+    int key_found;
+
+    if (path == NULL || key == NULL) {
+        return UINT64_MAX;
+    }
+
+    fp = fopen(path, "r");
+    if (!fp) {
+        if (warn_on_missing) {
+            flb_plg_warn(ctx->ins, "Failed to read %s", path);
+        }
+        else {
+            flb_plg_debug(ctx->ins, "Optional stat file unavailable: %s", path);
+        }
+        return UINT64_MAX;
+    }
+
+    while (getline(&line, &len, fp) != -1) {
+        cursor = line;
+        key_found = 0;
+
+        while ((field = strsep(&cursor, " :\t\r\n")) != NULL) {
+            if (*field == '\0') {
                 continue;
             }
-            if (strcmp(field, key) == 0) {
-                key_found = 1;
-                continue;
+            if (!key_found) {
+                if (strcmp(field, key) == 0) {
+                    key_found = 1;
+                    continue;
+                }
+                break;
             }
-            if (key_found) {
-                value = strtoull(field, NULL, 10);
-                flb_plg_trace(ctx->ins, "Found key %s: %lu", key, value);
+            if (parse_strict_u64(field, &value) == 0) {
+                flb_plg_trace(ctx->ins, "Found key %s: %" PRIu64, key, value);
                 fclose(fp);
-                flb_free(line);
-                flb_free(line2);
+                free(line);
                 return value;
             }
-            
+            break;
         }
-        flb_free(line2);
     }
-    flb_free(line);
-    flb_plg_warn(ctx->ins, "%s not found in %s", key, path);
+
+    free(line);
     fclose(fp);
-    return value;
+    if (warn_on_missing) {
+        flb_plg_warn(ctx->ins, "%s not found in %s", key, path);
+    }
+    return UINT64_MAX;
+}
+
+uint64_t read_key_value_from_file(struct flb_in_metrics *ctx, const char *path, const char *key)
+{
+    return read_key_value_from_file_opt(ctx, path, key, FLB_TRUE);
 }
 
 /*
  * Read uint64_t value from path previously picked from sysfs directory list.
- * If key is not NULL, it will be used to search a file instead of reading single value.
+ * If key is not NULL, search for that key inside the file instead of reading a
+ * single scalar line.
  */
-uint64_t get_data_from_sysfs(struct flb_in_metrics *ctx, flb_sds_t dir, flb_sds_t name, flb_sds_t key)
+uint64_t get_data_from_sysfs_opt(struct flb_in_metrics *ctx, flb_sds_t dir,
+                                 const char *name, const char *key, int warn_on_missing)
 {
     char path[SYSFS_FILE_PATH_SIZE];
+    int n;
     uint64_t data = UINT64_MAX;
-    path[0]=0;
 
-    if (dir == NULL) {
-        return data;
+    if (dir == NULL || name == NULL) {
+        return UINT64_MAX;
     }
 
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t) n >= sizeof(path)) {
+        flb_plg_warn(ctx->ins, "Sysfs path too long: %s/%s", dir, name);
+        return UINT64_MAX;
+    }
 
     if (key == NULL) {
-        data = read_from_file(ctx, path);
+        data = read_from_file_opt(ctx, path, warn_on_missing);
     }
     else {
-        data = read_key_value_from_file(ctx, path, key);
+        data = read_key_value_from_file_opt(ctx, path, key, warn_on_missing);
     }
-    flb_plg_debug(ctx->ins, "%s: %lu", path, data);
+    flb_plg_debug(ctx->ins, "%s: %" PRIu64, path, data);
     return data;
+}
+
+uint64_t get_data_from_sysfs(struct flb_in_metrics *ctx, flb_sds_t dir,
+                             const char *name, const char *key)
+{
+    return get_data_from_sysfs_opt(ctx, dir, name, key, FLB_TRUE);
 }
 
 /*
  * Read all cgroups v2 io.stat counters in a single pass and store them in cnt.
  * io.stat lines look like:
  *   "8:0 rbytes=1024 wbytes=0 rios=2 wios=0 dbytes=0 dios=0"
- * The rbytes/wbytes/rios/wios fields are summed across all block devices. On a
- * missing or unreadable file (for example cgroups v1, where io.stat does not
- * exist) the four counters are set to UINT64_MAX so they are treated as invalid
- * and skipped, mirroring the other sysfs readers. An existing but empty io.stat
- * (no I/O yet) yields 0 for each counter.
  */
-void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, flb_sds_t name, struct container *cnt)
+void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, const char *name,
+                  struct container *cnt)
 {
     char path[SYSFS_FILE_PATH_SIZE];
     FILE *fp;
@@ -150,6 +274,7 @@ void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, flb_sds_t name, str
     char *pos;
     size_t len = 0;
     int i;
+    int n;
     struct {
         const char *key;
         size_t key_len;
@@ -166,15 +291,19 @@ void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, flb_sds_t name, str
     cnt->disk_reads = UINT64_MAX;
     cnt->disk_writes = UINT64_MAX;
 
-    if (dir == NULL) {
+    if (dir == NULL || name == NULL) {
         return;
     }
 
-    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n < 0 || (size_t) n >= sizeof(path)) {
+        flb_plg_warn(ctx->ins, "Sysfs io.stat path too long: %s/%s", dir, name);
+        return;
+    }
 
     fp = fopen(path, "r");
     if (!fp) {
-        flb_plg_warn(ctx->ins, "Failed to read %s", path);
+        flb_plg_debug(ctx->ins, "Optional io.stat file unavailable: %s", path);
         return;
     }
 
@@ -191,63 +320,94 @@ void read_io_stat(struct flb_in_metrics *ctx, flb_sds_t dir, flb_sds_t name, str
             }
         }
     }
-    flb_free(line);
+    free(line);
     fclose(fp);
 
-    flb_plg_debug(ctx->ins, "%s: rbytes=%lu wbytes=%lu rios=%lu wios=%lu", path,
-                  cnt->disk_read_bytes, cnt->disk_write_bytes,
+    flb_plg_debug(ctx->ins, "%s: rbytes=%" PRIu64 " wbytes=%" PRIu64 " rios=%" PRIu64 " wios=%" PRIu64,
+                  path, cnt->disk_read_bytes, cnt->disk_write_bytes,
                   cnt->disk_reads, cnt->disk_writes);
 }
 
 /*
- * Check if container sysfs data is pressent in previously generated list of sysfs directories.
- * For cgroups v1, use subsystem (directory, for example memory) to search full path.
+ * Find container cgroup directory in the collected sysfs list.
+ * First checks classic Podman libpod-<id> directories, then falls back to
+ * Podman Quadlet (--cgroups=split) "<unit>.service/container" directories.
  */
-int get_container_sysfs_subdirectory(struct flb_in_metrics *ctx, flb_sds_t id, flb_sds_t subsystem, flb_sds_t *path)
+int get_container_sysfs_subdirectory(struct flb_in_metrics *ctx, flb_sds_t id,
+                                     flb_sds_t name, flb_sds_t subsystem, flb_sds_t *path)
 {
-   struct sysfs_path *pth;
-   struct mk_list *head;
-   struct mk_list *tmp;
+    struct sysfs_path *pth;
+    struct mk_list *head;
 
-    mk_list_foreach_safe(head, tmp, &ctx->sysfs_items) {
-        pth = mk_list_entry(head, struct sysfs_path, _head);
-        if (strstr(pth->path, id) != 0) {
-            if (subsystem != NULL && strstr(pth->path, subsystem) == 0) {
-                continue;
+    *path = NULL;
+
+    if (id != NULL && flb_sds_len(id) > 0) {
+        mk_list_foreach(head, &ctx->sysfs_items) {
+            pth = mk_list_entry(head, struct sysfs_path, _head);
+            if (strstr(pth->path, id) != NULL) {
+                if (subsystem != NULL && strstr(pth->path, subsystem) == NULL) {
+                    continue;
+                }
+                *path = pth->path;
+                flb_plg_trace(ctx->ins, "Found path for %s: %s", id, pth->path);
+                return 0;
             }
-            *path = pth->path;
-            flb_plg_trace(ctx->ins, "Found path for %s: %s", id, pth->path);
-            return 0;
         }
     }
-    *path = NULL;
+
+    if (name != NULL && flb_sds_len(name) > 0) {
+        char direct_suffix[SYSFS_FILE_PATH_SIZE];
+        char prefixed_suffix[SYSFS_FILE_PATH_SIZE];
+        int n1 = snprintf(direct_suffix, sizeof(direct_suffix), "/%s%s/%s",
+                          name, SYSFS_SERVICE_SUFFIX, SYSFS_QUADLET_CONTAINER);
+        int n2 = snprintf(prefixed_suffix, sizeof(prefixed_suffix), "/%s%s%s/%s",
+                          SYSFS_QUADLET_UNIT_PREFIX, name, SYSFS_SERVICE_SUFFIX,
+                          SYSFS_QUADLET_CONTAINER);
+
+        mk_list_foreach(head, &ctx->sysfs_items) {
+            pth = mk_list_entry(head, struct sysfs_path, _head);
+            if (subsystem != NULL && strstr(pth->path, subsystem) == NULL) {
+                continue;
+            }
+            if ((n1 > 0 && (size_t) n1 < sizeof(direct_suffix) &&
+                 name_ends_with(pth->path, direct_suffix) == 0) ||
+                (n2 > 0 && (size_t) n2 < sizeof(prefixed_suffix) &&
+                 name_ends_with(pth->path, prefixed_suffix) == 0)) {
+                *path = pth->path;
+                flb_plg_trace(ctx->ins, "Found Quadlet split-cgroup path for %s: %s",
+                              name, pth->path);
+                return 0;
+            }
+        }
+    }
+
     return -1;
 }
 
 /*
-* Read data from /proc/ subsystem containing all data about network usage for pid (so, in this case,
-* for container). These fields seem to be in constant positions, so check only specific fields in each
-* row.
-*/
-int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, uint64_t pid) {
+ * Read network usage counters for container PID from /proc/<pid>/net/dev.
+ */
+int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, uint64_t pid)
+{
     char path[PROCFS_FILE_PATH_SIZE];
     char pid_buff[PID_BUFFER_SIZE];
-
-    FILE * fp;
-    flb_sds_t line  = NULL;
-    flb_sds_t field = NULL;
-    flb_sds_t line2 = NULL;
-
+    FILE *fp;
+    char *line = NULL;
+    char *cursor = NULL;
+    char *field = NULL;
     size_t len = 0;
-    ssize_t read = 0;
+    size_t flen;
+    int n;
     int curr_line = 0;
     int curr_field = 0;
-
     struct net_iface *iface;
 
-    path[0]=0;
-    sprintf(pid_buff, "%" PRIu64, pid);
-    snprintf(path, sizeof(path), "%s/%s/%s", ctx->procfs_path, pid_buff, PROC_NET_SUFFIX);
+    snprintf(pid_buff, sizeof(pid_buff), "%" PRIu64, pid);
+    n = snprintf(path, sizeof(path), "%s/%s/%s", ctx->procfs_path, pid_buff, PROC_NET_SUFFIX);
+    if (n < 0 || (size_t) n >= sizeof(path)) {
+        flb_plg_warn(ctx->ins, "Procfs path too long for PID %s", pid_buff);
+        return -1;
+    }
 
     fp = fopen(path, "r");
     if (fp == NULL) {
@@ -255,9 +415,9 @@ int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, ui
         return -1;
     }
 
-    while ((read = getline(&line, &len, fp)) != -1) {
-        line2 = line;
-        if (curr_line++ <= DEV_NET_IGNORE_LINES) {
+    while (getline(&line, &len, fp) != -1) {
+        cursor = line;
+        if (curr_line++ < DEV_NET_IGNORE_LINES) {
             flb_plg_trace(ctx->ins, "Ignoring line %d in %s", curr_line, path);
             continue;
         }
@@ -265,6 +425,8 @@ int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, ui
         iface = flb_malloc(sizeof(struct net_iface));
         if (!iface) {
             flb_errno();
+            free(line);
+            fclose(fp);
             return -1;
         }
         iface->name = NULL;
@@ -273,42 +435,60 @@ int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, ui
         iface->tx_bytes = UINT64_MAX;
         iface->tx_errors = UINT64_MAX;
 
-
-        while( (field = strsep(&line2, " ")) != NULL ) {
-            if( *field == '\0' ) {
+        curr_field = 0;
+        while ((field = strsep(&cursor, " \t\r\n")) != NULL) {
+            if (*field == '\0') {
                 continue;
             }
-            switch (curr_field++)
-            {
+            switch (curr_field++) {
             case DEV_NET_NAME:
-                /* Remove ':' from the end of name */
-                iface->name = flb_sds_create_len(field, strlen(field)-1);
-                flb_plg_trace(ctx->ins, "Reading name from %s: %s", path, iface->name);
+                flen = strlen(field);
+                if (flen > 0 && field[flen - 1] == ':') {
+                    flen--;
+                }
+                if (flen > 0) {
+                    iface->name = flb_sds_create_len(field, flen);
+                    if (!iface->name) {
+                        flb_errno();
+                        flb_free(iface);
+                        free(line);
+                        fclose(fp);
+                        return -1;
+                    }
+                    flb_plg_trace(ctx->ins, "Reading name from %s: %s", path, iface->name);
+                }
                 break;
 
             case DEV_NET_RX_BYTES:
-                iface->rx_bytes = strtoull(field, NULL, 10);
-                flb_plg_trace(ctx->ins, "Reading rx_bytes from %s: %lu", path, iface->rx_bytes);
+                parse_strict_u64(field, &iface->rx_bytes);
+                flb_plg_trace(ctx->ins, "Reading rx_bytes from %s: %" PRIu64, path, iface->rx_bytes);
                 break;
 
             case DEV_NET_RX_ERRORS:
-                iface->rx_errors = strtoull(field, NULL, 10);
-                flb_plg_trace(ctx->ins, "Reading rx_errors from %s: %lu", path, iface->rx_errors);
+                parse_strict_u64(field, &iface->rx_errors);
+                flb_plg_trace(ctx->ins, "Reading rx_errors from %s: %" PRIu64, path, iface->rx_errors);
                 break;
 
             case DEV_NET_TX_BYTES:
-                iface->tx_bytes = strtoull(field, NULL, 10);
-                flb_plg_trace(ctx->ins, "Reading tx_bytes from %s: %lu", path, iface->tx_bytes);
+                parse_strict_u64(field, &iface->tx_bytes);
+                flb_plg_trace(ctx->ins, "Reading tx_bytes from %s: %" PRIu64, path, iface->tx_bytes);
                 break;
 
             case DEV_NET_TX_ERRORS:
-                iface->tx_errors = strtoull(field, NULL, 10);
-                flb_plg_trace(ctx->ins, "Reading tx_errors from %s: %lu", path, iface->tx_errors);
+                parse_strict_u64(field, &iface->tx_errors);
+                flb_plg_trace(ctx->ins, "Reading tx_errors from %s: %" PRIu64, path, iface->tx_errors);
+                break;
+
+            default:
                 break;
             }
         }
-        flb_free(line2);
-        curr_field = 0;
+
+        if (iface->name == NULL || flb_sds_len(iface->name) == 0) {
+            flb_sds_destroy(iface->name);
+            flb_free(iface);
+            continue;
+        }
 
         /* Ignore virtual interfaces connected to podman containers */
         if (name_starts_with(iface->name, VETH_INTERFACE) == 0) {
@@ -320,60 +500,107 @@ int get_net_data_from_proc(struct flb_in_metrics *ctx, struct container *cnt, ui
         mk_list_add(&iface->_head, &cnt->net_data);
     }
 
-    flb_free(line);
+    free(line);
     fclose(fp);
     return 0;
 }
 
-/*
- * Iterate over directories in sysfs system and collect all libpod-* directories
- */
-int collect_sysfs_directories(struct flb_in_metrics *ctx, flb_sds_t name)
+static int collect_sysfs_directories_depth(struct flb_in_metrics *ctx, const char *name, int depth)
 {
     char path[SYSFS_FILE_PATH_SIZE];
-    path[0] = 0;
     DIR *dir;
     struct dirent *entry;
-    struct sysfs_path *pth;
+    struct stat st;
+    int is_dir;
+    int n;
 
-    if (!(dir = opendir(name))) {
+    if (name == NULL || depth > SYSFS_MAX_RECURSION_DEPTH) {
+        return 0;
+    }
+
+    dir = opendir(name);
+    if (!dir) {
         flb_plg_warn(ctx->ins, "Failed to open %s", name);
         return -1;
     }
 
     while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, CURRENT_DIR) == 0 || strcmp(entry->d_name, PREV_DIR) == 0) {
+            continue;
+        }
+
+        n = snprintf(path, sizeof(path), "%s/%s", name, entry->d_name);
+        if (n < 0 || (size_t) n >= sizeof(path)) {
+            continue;
+        }
+
         if (entry->d_type == DT_DIR) {
-            if (strcmp(entry->d_name, CURRENT_DIR) == 0 || strcmp(entry->d_name, PREV_DIR) == 0) {
-                continue;
-            }
-            snprintf(path, sizeof(path), "%s/%s", name, entry->d_name);
+            is_dir = 1;
+        }
+        else if (entry->d_type == DT_UNKNOWN) {
+            is_dir = (lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        else {
+            is_dir = 0;
+        }
 
-            if (name_starts_with(entry->d_name, SYSFS_CONTAINER_PREFIX) == 0 &&
-                strcmp(entry->d_name, SYSFS_LIBPOD_PARENT) != 0 &&
-                strstr(entry->d_name, SYSFS_CONMON) == 0) {
-                pth = flb_malloc(sizeof(struct sysfs_path));
-                if (!pth) {
-                    flb_errno();
-                    closedir(dir);
-                    return -1;
+        if (!is_dir) {
+            continue;
+        }
+
+        if (name_starts_with(entry->d_name, SYSFS_CONTAINER_PREFIX) == 0 &&
+            strcmp(entry->d_name, SYSFS_LIBPOD_PARENT) != 0 &&
+            strstr(entry->d_name, SYSFS_CONMON) == NULL) {
+            if (add_sysfs_item(ctx, path) == -1) {
+                closedir(dir);
+                return -1;
+            }
+        }
+        else if (name_ends_with(entry->d_name, SYSFS_SERVICE_SUFFIX) == 0 &&
+                 strstr(entry->d_name, SYSFS_CONMON) == NULL) {
+            char container_dir[SYSFS_FILE_PATH_SIZE];
+            char probe_cpu[SYSFS_FILE_PATH_SIZE];
+            char probe_mem[SYSFS_FILE_PATH_SIZE];
+            int nc = snprintf(container_dir, sizeof(container_dir), "%s/%s",
+                              path, SYSFS_QUADLET_CONTAINER);
+            if (nc > 0 && (size_t) nc < sizeof(container_dir)) {
+                int np1 = snprintf(probe_cpu, sizeof(probe_cpu), "%s/%s",
+                                   container_dir, V2_SYSFS_FILE_CPU_STAT);
+                int np2 = snprintf(probe_mem, sizeof(probe_mem), "%s/%s",
+                                   container_dir, V2_SYSFS_FILE_MEMORY);
+                if ((np1 > 0 && (size_t) np1 < sizeof(probe_cpu) && access(probe_cpu, F_OK) == 0) ||
+                    (np2 > 0 && (size_t) np2 < sizeof(probe_mem) && access(probe_mem, F_OK) == 0)) {
+                    if (add_sysfs_item(ctx, container_dir) == -1) {
+                        closedir(dir);
+                        return -1;
+                    }
+                    continue;
                 }
-                pth->path = flb_sds_create(path);
-                flb_plg_debug(ctx->ins, "Collected sysfs directory: %s", pth->path);
-                mk_list_add(&pth->_head, &ctx->sysfs_items);
             }
+        }
 
-            collect_sysfs_directories(ctx, path);
+        if (collect_sysfs_directories_depth(ctx, path, depth + 1) == -1) {
+            /* Subdirectory access failures (e.g. transient cgroup vanished) are non-fatal */
+            flb_plg_debug(ctx->ins, "Skipped unreadable cgroup subdirectory %s", path);
         }
     }
+
     closedir(dir);
     return 0;
 }
 
 /*
- * Iterate over previously created container list. For each entry, generate its
- * paths in sysfs system directory. From this path, grab data about container metrics
- * and put it this entry.
- * This function is used in cgroups v1 - meaning different directories for files.
+ * Iterate over directories in sysfs cgroup hierarchy and collect container
+ * cgroup paths (both classic libpod-* scopes and Quadlet --cgroups=split
+ * *.service/container cgroups).
+ */
+int collect_sysfs_directories(struct flb_in_metrics *ctx, const char *name)
+{
+    return collect_sysfs_directories_depth(ctx, name, 0);
+}
+
+/*
+ * Fill container counters from cgroups v1 hierarchy.
  */
 int fill_counters_with_sysfs_data_v1(struct flb_in_metrics *ctx)
 {
@@ -388,36 +615,34 @@ int fill_counters_with_sysfs_data_v1(struct flb_in_metrics *ctx)
     mk_list_foreach_safe(head, tmp, &ctx->items) {
         cnt = mk_list_entry(head, struct container, _head);
 
-        get_container_sysfs_subdirectory(ctx, cnt->id, V1_SYSFS_MEMORY, &mem_path);
-        get_container_sysfs_subdirectory(ctx, cnt->id, V1_SYSFS_CPU, &cpu_path);
-        get_container_sysfs_subdirectory(ctx, cnt->id, V1_SYSFS_SYSTEMD, &systemd_path);
+        get_container_sysfs_subdirectory(ctx, cnt->id, cnt->name, V1_SYSFS_MEMORY, &mem_path);
+        get_container_sysfs_subdirectory(ctx, cnt->id, cnt->name, V1_SYSFS_CPU, &cpu_path);
+        get_container_sysfs_subdirectory(ctx, cnt->id, cnt->name, V1_SYSFS_SYSTEMD, &systemd_path);
 
         cnt->memory_usage = get_data_from_sysfs(ctx, mem_path, V1_SYSFS_FILE_MEMORY, NULL);
-        cnt->memory_max_usage = get_data_from_sysfs(ctx, mem_path, V1_SYSFS_FILE_MAX_MEMORY, NULL);
-        cnt->rss = get_data_from_sysfs(ctx, mem_path, V1_SYSFS_FILE_MEMORY_STAT, STAT_KEY_RSS);
-        cnt->memory_limit = get_data_from_sysfs(ctx, mem_path, V1_SYSFS_FILE_MEMORY_LIMIT, NULL);
-        cnt->cpu_user = get_data_from_sysfs(ctx, cpu_path, V1_SYSFS_FILE_CPU_USER, NULL);
-        cnt->cpu = get_data_from_sysfs(ctx, cpu_path, V1_SYSFS_FILE_CPU, NULL);
-        pid = get_data_from_sysfs(ctx, systemd_path, V1_SYSFS_FILE_PIDS, NULL);
+        cnt->memory_max_usage = get_data_from_sysfs_opt(ctx, mem_path, V1_SYSFS_FILE_MAX_MEMORY, NULL, FLB_FALSE);
+        cnt->rss = get_data_from_sysfs_opt(ctx, mem_path, V1_SYSFS_FILE_MEMORY_STAT, STAT_KEY_RSS, FLB_FALSE);
+        cnt->memory_limit = get_data_from_sysfs_opt(ctx, mem_path, V1_SYSFS_FILE_MEMORY_LIMIT, NULL, FLB_FALSE);
+        cnt->cpu_user = get_data_from_sysfs_opt(ctx, cpu_path, V1_SYSFS_FILE_CPU_USER, NULL, FLB_FALSE);
+        cnt->cpu = get_data_from_sysfs_opt(ctx, cpu_path, V1_SYSFS_FILE_CPU, NULL, FLB_FALSE);
+        pid = get_data_from_sysfs_opt(ctx, systemd_path, V1_SYSFS_FILE_PIDS, NULL, FLB_FALSE);
         if (pid && pid != UINT64_MAX) {
             get_net_data_from_proc(ctx, cnt, pid);
         }
         else {
-            flb_plg_warn(ctx->ins, "Failed to collect PID for %s", cnt->name);
+            flb_plg_debug(ctx->ins, "Failed to collect PID for %s", cnt->name);
         }
     }
     return 0;
 }
 
 /*
- * Iterate over previously created container list. For each entry, generate its
- * path in sysfs system directory. From this path, grab data about container metrics
- * and put it this entry.
- * This function is used in cgroups v2 - meaning same directory for all files.
+ * Fill container counters from cgroups v2 unified hierarchy.
  */
 int fill_counters_with_sysfs_data_v2(struct flb_in_metrics *ctx)
 {
     uint64_t pid;
+    uint64_t inactive_file;
     flb_sds_t path;
     struct container *cnt;
     struct mk_list *head;
@@ -426,51 +651,107 @@ int fill_counters_with_sysfs_data_v2(struct flb_in_metrics *ctx)
     mk_list_foreach_safe(head, tmp, &ctx->items) {
         cnt = mk_list_entry(head, struct container, _head);
 
-        get_container_sysfs_subdirectory(ctx, cnt->id, NULL, &path);
+        if (get_container_sysfs_subdirectory(ctx, cnt->id, cnt->name, NULL, &path) != 0 ||
+            path == NULL) {
+            flb_plg_debug(ctx->ins, "No active cgroup v2 directory for container %s (%s)",
+                          cnt->name, cnt->id);
+            continue;
+        }
 
         cnt->memory_usage = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_MEMORY, NULL);
-        cnt->memory_max_usage = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_MAX_MEMORY, NULL);
-        cnt->rss = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_MEMORY_STAT, STAT_KEY_RSS);
-        cnt->memory_limit = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_MEMORY_LIMIT, NULL);
-        cnt->cpu_user = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_CPU_STAT, STAT_KEY_CPU_USER);
-        cnt->cpu = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_CPU_STAT, STAT_KEY_CPU);
+        cnt->memory_max_usage = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_MAX_MEMORY, NULL, FLB_FALSE);
+
+        /* cgroups v2 memory.stat exports anonymous RSS as "anon"; fall back to "rss" for compatibility */
+        cnt->rss = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_MEMORY_STAT, STAT_KEY_V2_RSS, FLB_FALSE);
+        if (cnt->rss == UINT64_MAX) {
+            cnt->rss = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_MEMORY_STAT, STAT_KEY_RSS, FLB_FALSE);
+        }
+
+        if (cnt->memory_usage != UINT64_MAX) {
+            inactive_file = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_MEMORY_STAT,
+                                                    STAT_KEY_V2_INACTIVE_FILE, FLB_FALSE);
+            if (inactive_file != UINT64_MAX) {
+                cnt->memory_working_set = (cnt->memory_usage > inactive_file)
+                                              ? (cnt->memory_usage - inactive_file)
+                                              : 0;
+            }
+            else {
+                cnt->memory_working_set = cnt->memory_usage;
+            }
+        }
+
+        cnt->memory_limit = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_MEMORY_LIMIT, NULL, FLB_FALSE);
+        cnt->cpu_user = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_CPU_STAT, STAT_KEY_CPU_USER, FLB_FALSE);
+        cnt->cpu = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_CPU_STAT, STAT_KEY_CPU, FLB_FALSE);
         read_io_stat(ctx, path, V2_SYSFS_FILE_IO_STAT, cnt);
-        pid = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_PIDS, NULL);
+
+        pid = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_PIDS, NULL, FLB_FALSE);
         if (!pid || pid == UINT64_MAX) {
-            pid = get_data_from_sysfs(ctx, path, V2_SYSFS_FILE_PIDS_ALT, NULL);
+            pid = get_data_from_sysfs_opt(ctx, path, V2_SYSFS_FILE_PIDS_ALT, NULL, FLB_FALSE);
         }
         if (pid && pid != UINT64_MAX) {
             get_net_data_from_proc(ctx, cnt, pid);
         }
         else {
-            flb_plg_warn(ctx->ins, "Failed to collect PID for %s", cnt->name);
+            flb_plg_debug(ctx->ins, "Failed to collect PID for %s", cnt->name);
         }
     }
     return 0;
 }
 
 /*
- * Check if flb_sds_t starts with given string
+ * Check if C string s starts with prefix str.
  */
-int name_starts_with(flb_sds_t s, const char *str)
+int name_starts_with(const char *s, const char *str)
 {
-    size_t len = strlen(str);
-    size_t flen = flb_sds_len(s);
+    size_t len;
+    size_t slen;
 
-    if (s == NULL || len > flen) {
+    if (s == NULL || str == NULL) {
+        return -1;
+    }
+
+    len = strlen(str);
+    slen = strlen(s);
+    if (len > slen) {
         return -1;
     }
 
     return strncmp(s, str, len);
 }
 
-/* 
- * Calculate which cgroup version is used on host by checing existence of
- * cgroup.controllers file (if it exists, it is V2).
+/*
+ * Check if C string s ends with suffix.
+ */
+int name_ends_with(const char *s, const char *suffix)
+{
+    size_t slen;
+    size_t suflen;
+
+    if (s == NULL || suffix == NULL) {
+        return -1;
+    }
+
+    slen = strlen(s);
+    suflen = strlen(suffix);
+    if (suflen > slen) {
+        return -1;
+    }
+
+    return strcmp(s + (slen - suflen), suffix);
+}
+
+/*
+ * Detect host cgroup version by checking for cgroup.controllers (cgroups v2).
  */
 int get_cgroup_version(struct flb_in_metrics *ctx)
 {
     char path[SYSFS_FILE_PATH_SIZE];
-    snprintf(path, sizeof(path), "%s/%s", ctx->sysfs_path, CGROUP_V2_PATH);
+    int n;
+
+    n = snprintf(path, sizeof(path), "%s/%s", ctx->sysfs_path, CGROUP_V2_PATH);
+    if (n < 0 || (size_t) n >= sizeof(path)) {
+        return CGROUP_V1;
+    }
     return (access(path, F_OK) == 0) ? CGROUP_V2 : CGROUP_V1;
 }

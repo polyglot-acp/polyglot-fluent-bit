@@ -15,6 +15,9 @@
  *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
+ *
+ *  Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+ *  - Added forward declaration for destroy_metric_series().
  */
 
 #ifndef FLB_IN_PODMAN_METRICS_H
@@ -33,6 +36,7 @@
 static int collect_container_data(struct flb_in_metrics *ctx);
 static int add_container_to_list(struct flb_in_metrics *ctx, flb_sds_t id, flb_sds_t name, flb_sds_t image_name);
 static int destroy_container_list(struct flb_in_metrics *ctx);
+static void destroy_metric_series(struct flb_in_metrics *ctx);
 
 static int create_counter(struct flb_in_metrics *ctx, struct cmt_counter **counter, flb_sds_t id, flb_sds_t name, flb_sds_t image_name, flb_sds_t metric_prefix,
                           flb_sds_t *fieds, flb_sds_t metric_name, flb_sds_t description, flb_sds_t interface, uint64_t value);

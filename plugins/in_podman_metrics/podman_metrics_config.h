@@ -15,6 +15,10 @@
  *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  *  See the License for the specific language governing permissions and
  *  limitations under the License.
+ *
+ *  Modified by Polyglot (https://github.com/polyglot-acp/polyglot-fluent-bit):
+ *  - Added Podman Quadlet (--cgroups=split) systemd unit cgroup discovery constants.
+ *  - Added cgroups v2 memory.stat anonymous RSS / working-set keys and recursion guard.
  */
 
 #ifndef FLB_IN_PODMAN_METRICS_CONFIG_H
@@ -31,9 +35,10 @@
 /* Buffers and sizes */
 #define JSON_TOKENS                     2048
 #define PID_BUFFER_SIZE                 21
-#define SYSFS_FILE_PATH_SIZE            512
+#define SYSFS_FILE_PATH_SIZE            1024
 #define PROCFS_FILE_PATH_SIZE           512
 #define CGROUP_PATH_SIZE                25
+#define SYSFS_MAX_RECURSION_DEPTH       16
 
 /* Special paths for sysfs traversal */
 #define CURRENT_DIR                     "."
@@ -65,6 +70,9 @@
 #define SYSFS_CONTAINER_PREFIX          "libpod"
 #define SYSFS_LIBPOD_PARENT             "libpod_parent"
 #define SYSFS_CONMON                    "conmon"
+#define SYSFS_SERVICE_SUFFIX            ".service"
+#define SYSFS_QUADLET_CONTAINER         "container"
+#define SYSFS_QUADLET_UNIT_PREFIX       "container-"
 
 /* Default podman config file path, in case of not provided one */
 #define PODMAN_CONFIG_DEFAULT_PATH      "/var/lib/containers/storage/overlay-containers/containers.json"
@@ -79,6 +87,8 @@
 
 /* Key names in .stat files */
 #define STAT_KEY_RSS                    "rss"
+#define STAT_KEY_V2_RSS                 "anon"
+#define STAT_KEY_V2_INACTIVE_FILE       "inactive_file"
 #define STAT_KEY_CPU                    "usage_usec"
 #define STAT_KEY_CPU_USER               "user_usec"
 
@@ -124,6 +134,8 @@
 #define DESCRIPTION_MEMORY_LIMIT        "Container memory limit in bytes"
 #define GAUGE_MEMORY_RSS                "rss"
 #define DESCRIPTION_MEMORY_RSS          "Container RSS in bytes"
+#define GAUGE_MEMORY_WORKING_SET        "working_set_bytes"
+#define DESCRIPTION_MEMORY_WORKING_SET  "Container working set memory in bytes"
 
 #define COUNTER_CPU_PREFIX              "cpu"
 #define COUNTER_CPU_USER                "user_seconds_total"
@@ -170,6 +182,7 @@ struct container {
     uint64_t        memory_usage;
     uint64_t        memory_max_usage;
     uint64_t        memory_limit;
+    uint64_t        memory_working_set;
     uint64_t        cpu;
     uint64_t        cpu_user;
     uint64_t        rss;
@@ -203,6 +216,7 @@ struct flb_in_metrics {
     struct cmt_counter *c_memory_max_usage;
     struct cmt_counter *c_memory_limit;
     struct cmt_gauge   *g_rss;
+    struct cmt_gauge   *g_memory_working_set;
     struct cmt_counter *c_cpu_user;
     struct cmt_counter *c_cpu;
     struct cmt_counter *rx_bytes;
