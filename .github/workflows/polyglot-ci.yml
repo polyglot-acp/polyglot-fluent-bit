@@ -44,6 +44,7 @@ jobs:
             -DFLB_WASM=Off \
             -DFLB_LUAJIT=Off \
             -DFLB_STREAM_PROCESSOR=Off \
+            -DFLB_OUT_LIB=On \
             -DFLB_IN_PODMAN_METRICS=On \
             -DFLB_TESTS_RUNTIME=On
           cmake --build build-asan --target flb-rt-in_podman_metrics -j "$(nproc)"
@@ -79,6 +80,7 @@ jobs:
             -DFLB_WASM=Off \
             -DFLB_LUAJIT=Off \
             -DFLB_STREAM_PROCESSOR=Off \
+            -DFLB_OUT_LIB=On \
             -DFLB_IN_PODMAN_METRICS=On \
             -DFLB_TESTS_RUNTIME=On
           cmake --build build-jemalloc --target flb-rt-in_podman_metrics -j "$(nproc)"
