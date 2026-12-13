@@ -50,6 +50,7 @@ RUN cmake \
     -DFLB_MINIMAL=On \
     -DFLB_WASM=Off \
     -DFLB_LUAJIT=Off \
+    -DFLB_KAFKA=Off \
     -DFLB_STREAM_PROCESSOR=Off \
     -DFLB_OUT_KAFKA=Off \
     -DFLB_OUT_PGSQL=Off \

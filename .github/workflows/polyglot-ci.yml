@@ -43,6 +43,7 @@ jobs:
             -DFLB_MINIMAL=On \
             -DFLB_WASM=Off \
             -DFLB_LUAJIT=Off \
+            -DFLB_KAFKA=Off \
             -DFLB_STREAM_PROCESSOR=Off \
             -DFLB_OUT_LIB=On \
             -DFLB_IN_PODMAN_METRICS=On \
@@ -79,6 +80,7 @@ jobs:
             -DFLB_MINIMAL=On \
             -DFLB_WASM=Off \
             -DFLB_LUAJIT=Off \
+            -DFLB_KAFKA=Off \
             -DFLB_STREAM_PROCESSOR=Off \
             -DFLB_OUT_LIB=On \
             -DFLB_IN_PODMAN_METRICS=On \
